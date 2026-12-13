@@ -1,0 +1,6 @@
+{
+  "name": "CHENAB Media",
+  "description": "Official website for CHENAB Media, an independent music company and record label based in the Chenab Valley, Jammu & Kashmir, India.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
