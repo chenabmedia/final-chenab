@@ -198,6 +198,7 @@ export interface DemoSubmissionEntry extends DemoSubmissionInput {
 export interface TicketOrderRecord {
   id: string;
   referenceId: string;
+  idempotencyKey?: string;
   eventId: string;
   eventTitle: string;
   categoryId: string;
@@ -222,7 +223,7 @@ export interface PaymentTransactionRecord {
   id: string;
   orderId: string;
   orderReferenceId: string;
-  provider: 'razorpay';
+  provider: string;
   providerOrderId: string;
   providerPaymentId: string;
   amountInr: number;

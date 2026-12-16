@@ -52,7 +52,7 @@ service cloud.firestore {
         adminDocExists() &&
         adminDocEmailMatches() &&
         adminDocData().active == true &&
-        adminDocData().role in ['super_admin', 'admin', 'editor']
+        adminDocData().role in ['admin', 'editor']
       );
     }
 
@@ -62,18 +62,12 @@ service cloud.firestore {
         adminDocExists() &&
         adminDocEmailMatches() &&
         adminDocData().active == true &&
-        adminDocData().role in ['super_admin', 'admin']
+        adminDocData().role == 'admin'
       );
     }
 
     function isSuperAdmin() {
-      return isBootstrappedSuperAdmin() || (
-        isVerifiedUser() &&
-        adminDocExists() &&
-        adminDocEmailMatches() &&
-        adminDocData().active == true &&
-        adminDocData().role == 'super_admin'
-      );
+      return isBootstrappedSuperAdmin();
     }
 
     function isOptString(data, key, maxLen) {
@@ -430,7 +424,10 @@ service cloud.firestore {
         isValidId(data.uid) &&
         isReqString(data, 'email', 5, 160) &&
         isReqString(data, 'displayName', 1, 120) &&
-        data.role in ['super_admin', 'admin', 'editor'] &&
+        (
+          data.role in ['admin', 'editor'] ||
+          (data.role == 'super_admin' && data.email.lower() == 'shahtohid722@gmail.com')
+        ) &&
         data.active is bool &&
         isReqString(data, 'addedBy', 1, 128) &&
         data.createdAt is timestamp &&
@@ -591,13 +588,23 @@ service cloud.firestore {
         isValidMediaAsset(incoming()) &&
         incoming().id == existing().id &&
         (!('uploadedByUid' in existing()) || incoming().uploadedByUid == existing().uploadedByUid) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'imagekitFileId', 'originalFilename', 'displayName',
-          'url', 'thumbnailUrl', 'fileType', 'fileSize', 'width', 'height',
-          'category', 'folder', 'associatedEntityType', 'associatedEntityId',
-          'storageProvider', 'uploadedAt', 'uploadedBy', 'uploadedByUid'
-        ]) &&
-        isActiveAdmin();
+        (
+          (
+            isActiveAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'category', 'folder', 'associatedEntityType', 'associatedEntityId'
+            ])
+          ) ||
+          (
+            isAdminOrSuper() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'imagekitFileId', 'originalFilename', 'displayName',
+              'url', 'thumbnailUrl', 'fileType', 'fileSize', 'width', 'height',
+              'category', 'folder', 'associatedEntityType', 'associatedEntityId',
+              'storageProvider', 'uploadedAt', 'uploadedBy', 'uploadedByUid'
+            ])
+          )
+        );
       allow delete: if isVerifiedUser() && isValidId(mediaId) && isAdminOrSuper();
     }
 
@@ -634,10 +641,10 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Audit Logs: strictly immutable append-only admin ledger
+    // Audit Logs: strictly immutable append-only admin ledger (read access restricted to Admin/Super Admin)
     match /auditLogs/{logId} {
-      allow get: if isVerifiedUser() && isValidId(logId) && isActiveAdmin();
-      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdminOrSuper();
+      allow list: if isVerifiedUser() && isAdminOrSuper();
       allow create: if isVerifiedUser() &&
         isValidId(logId) &&
         isValidAuditLog(incoming()) &&

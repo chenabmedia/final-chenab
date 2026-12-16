@@ -1,6 +1,11 @@
 import type { AdminAccount, AdminRole } from '../types/media';
 
 export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'shahtohid722@gmail.com';
+export const SOLE_SUPER_ADMIN_EMAIL = BOOTSTRAPPED_SUPER_ADMIN_EMAIL;
+
+export function isPrimaryOwnerEmail(email: string | undefined | null): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === SOLE_SUPER_ADMIN_EMAIL;
+}
 
 export interface AdminMutationCheckInput {
   actorUid: string;
@@ -12,6 +17,10 @@ export interface AdminMutationCheckInput {
   nextActive?: boolean;
   action: 'upsert' | 'delete';
   existingAdmins: Pick<AdminAccount, 'uid' | 'email' | 'role' | 'active'>[];
+  /**
+   * Retained only for backward compatibility with existing call signatures.
+   * Non-owner values are ignored so environment overrides cannot alter primary ownership.
+   */
   bootstrappedEmail?: string;
 }
 
@@ -21,37 +30,36 @@ export interface AdminMutationCheckResult {
 }
 
 /**
- * Enforces strict RBAC & anti-lockout invariants on the trusted backend:
- * 1. Only super_admin may mutate admin accounts.
- * 2. The bootstrapped primary owner's identity (UID, email, super_admin role, active state) is immutable
- *    and cannot be modified, demoted, suspended, or deleted by any administrator.
- * 3. No duplicate admin record may claim the primary owner's email under a different UID,
+ * Enforces strict RBAC & sole super_admin ownership invariants on the trusted backend:
+ * 1. Only the verified primary owner (shahtohid722@gmail.com) holding super_admin may mutate admin accounts.
+ * 2. No other account can be created as or promoted to super_admin; other users may hold admin or editor roles only.
+ * 3. The primary owner's identity (UID, email, super_admin role, active state) is immutable
+ *    and cannot be modified, demoted, suspended, replaced, or deleted.
+ * 4. No duplicate admin record may claim the primary owner's email under a different UID,
  *    and an existing admin's bound email address cannot be reassigned.
- * 4. No super_admin can demote, suspend, or delete their own account.
- * 5. At least one active super_admin must always remain in the admins registry.
+ * 5. No caller can override the primary owner identity via bootstrappedEmail/env inputs.
  */
 export function validateAdminAccountMutation(
   input: AdminMutationCheckInput
 ): AdminMutationCheckResult {
-  if (input.actorRole !== 'super_admin') {
+  const ownerEmail = SOLE_SUPER_ADMIN_EMAIL;
+  const actorEmail = input.actorEmail.trim().toLowerCase();
+
+  if (input.actorRole !== 'super_admin' || actorEmail !== ownerEmail) {
     return {
       allowed: false,
-      reason: 'Only a super_admin can create, update, or remove administrator accounts.',
+      reason:
+        'Only the designated primary owner super_admin account can create, update, or remove administrator accounts.',
     };
   }
 
-  const bootstrapEmail = (input.bootstrappedEmail ?? BOOTSTRAPPED_SUPER_ADMIN_EMAIL)
-    .trim()
-    .toLowerCase();
-  const actorEmail = input.actorEmail.trim().toLowerCase();
   const existingTarget = input.existingAdmins.find((a) => a.uid === input.targetUid);
   const existingTargetEmail = existingTarget?.email.trim().toLowerCase();
   const incomingEmail = input.targetEmail.trim().toLowerCase();
   const effectiveTargetEmail = existingTargetEmail ?? incomingEmail;
   const isSelf = input.targetUid === input.actorUid;
-  const isTargetBootstrapped =
-    Boolean(bootstrapEmail) &&
-    (effectiveTargetEmail === bootstrapEmail || incomingEmail === bootstrapEmail);
+  const isTargetOwner =
+    effectiveTargetEmail === ownerEmail || incomingEmail === ownerEmail;
 
   if (input.action === 'delete') {
     if (isSelf) {
@@ -60,22 +68,11 @@ export function validateAdminAccountMutation(
         reason: 'You cannot delete your own administrator account.',
       };
     }
-    if (isTargetBootstrapped) {
+    if (isTargetOwner) {
       return {
         allowed: false,
-        reason: 'The bootstrapped primary super_admin account is protected from deletion.',
+        reason: 'The primary owner super_admin account is protected from deletion.',
       };
-    }
-    if (existingTarget?.role === 'super_admin' && existingTarget.active) {
-      const remainingSuperAdmins = input.existingAdmins.filter(
-        (a) => a.uid !== input.targetUid && a.role === 'super_admin' && a.active
-      );
-      if (remainingSuperAdmins.length === 0) {
-        return {
-          allowed: false,
-          reason: 'Cannot delete the last active super_admin account.',
-        };
-      }
     }
     return { allowed: true };
   }
@@ -92,10 +89,9 @@ export function validateAdminAccountMutation(
   }
 
   if (
-    Boolean(bootstrapEmail) &&
-    incomingEmail === bootstrapEmail &&
+    incomingEmail === ownerEmail &&
     input.existingAdmins.some(
-      (a) => a.email.trim().toLowerCase() === bootstrapEmail && a.uid !== input.targetUid
+      (a) => a.email.trim().toLowerCase() === ownerEmail && a.uid !== input.targetUid
     )
   ) {
     return {
@@ -107,40 +103,23 @@ export function validateAdminAccountMutation(
   if (isSelf && (nextRole !== 'super_admin' || !nextActive)) {
     return {
       allowed: false,
-      reason: 'You cannot demote or suspend your own super_admin account.',
+      reason: 'You cannot demote or suspend the primary owner super_admin account.',
     };
   }
 
-  if (isTargetBootstrapped && (nextRole !== 'super_admin' || !nextActive)) {
+  if (isTargetOwner && (nextRole !== 'super_admin' || !nextActive)) {
+    return {
+      allowed: false,
+      reason: 'The primary owner super_admin account cannot be demoted or suspended.',
+    };
+  }
+
+  if (!isTargetOwner && nextRole === 'super_admin') {
     return {
       allowed: false,
       reason:
-        'The bootstrapped primary super_admin account cannot be demoted or suspended.',
+        'Only the designated primary owner account may hold the super_admin role. Assign admin or editor instead.',
     };
-  }
-
-  if (isTargetBootstrapped && actorEmail !== bootstrapEmail) {
-    return {
-      allowed: false,
-      reason:
-        'Only the verified primary owner can initialize their own super_admin record; other admins cannot alter the bootstrapped primary super_admin.',
-    };
-  }
-
-  if (
-    existingTarget?.role === 'super_admin' &&
-    existingTarget.active &&
-    (nextRole !== 'super_admin' || !nextActive)
-  ) {
-    const otherActiveSuperAdmins = input.existingAdmins.filter(
-      (a) => a.uid !== input.targetUid && a.role === 'super_admin' && a.active
-    );
-    if (otherActiveSuperAdmins.length === 0) {
-      return {
-        allowed: false,
-        reason: 'Cannot demote or suspend the last active super_admin account.',
-      };
-    }
   }
 
   return { allowed: true };

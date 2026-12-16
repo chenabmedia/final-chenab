@@ -310,7 +310,6 @@ export async function fetchAdminWorkspaceClient(): Promise<{
       demosSnap,
       ticketOrdersSnap,
       paymentsSnap,
-      logsSnap,
     ] = await Promise.all([
       getDoc(doc(firestore, 'sitePages', 'draft')),
       getDoc(doc(firestore, 'sitePages', 'published')),
@@ -321,10 +320,9 @@ export async function fetchAdminWorkspaceClient(): Promise<{
       getDocs(query(collection(firestore, 'demoSubmissions'), limit(100))),
       getDocs(query(collection(firestore, 'ticketOrders'), orderBy('createdAt', 'desc'), limit(100))),
       getDocs(query(collection(firestore, 'paymentTransactions'), orderBy('createdAt', 'desc'), limit(100))),
-      getDocs(query(collection(firestore, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100))),
     ]);
 
-    // Admins list is restricted to admin/super_admin in rules; editors gracefully get []
+    // Admins list and audit logs are restricted to admin/super_admin in rules; editors gracefully get []
     let admins: AdminAccount[] = [];
     try {
       const adminsSnap = await getDocs(query(collection(firestore, 'admins'), limit(100)));
@@ -341,6 +339,25 @@ export async function fetchAdminWorkspaceClient(): Promise<{
         .sort((a, b) => a.email.localeCompare(b.email));
     } catch {
       admins = [];
+    }
+
+    let auditLogs: AuditLogEntry[] = [];
+    try {
+      const logsSnap = await getDocs(
+        query(collection(firestore, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100))
+      );
+      auditLogs = logsSnap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            ...(data as unknown as AuditLogEntry),
+            id: d.id,
+            createdAt: serializeTimestamp(data.createdAt),
+          };
+        })
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    } catch {
+      auditLogs = [];
     }
 
     const allReleases = releasesSnap.docs
@@ -422,17 +439,6 @@ export async function fetchAdminWorkspaceClient(): Promise<{
           id: d.id,
           createdAt: serializeTimestamp(data.createdAt),
           updatedAt: serializeTimestamp(data.updatedAt),
-        };
-      })
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-    const auditLogs = logsSnap.docs
-      .map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          ...(data as unknown as AuditLogEntry),
-          id: d.id,
-          createdAt: serializeTimestamp(data.createdAt),
         };
       })
       .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
@@ -771,12 +777,20 @@ export async function updateMediaItemClient(
   const firestore = requireDb(OperationType.UPDATE, path);
   try {
     const batch = writeBatch(firestore);
-    batch.set(
-      doc(firestore, 'mediaLibrary', item.id),
-      stripUndefined({ ...item, uploadedByUid: item.uploadedByUid ?? actor.uid })
-    );
     if (propagateUrl) {
+      batch.set(
+        doc(firestore, 'mediaLibrary', item.id),
+        stripUndefined({ ...item, uploadedByUid: item.uploadedByUid ?? actor.uid })
+      );
       await addPropagateMediaUpdatesToBatch(firestore, batch, item.id, item.url, actor);
+    } else {
+      batch.update(doc(firestore, 'mediaLibrary', item.id), {
+        displayName: item.displayName,
+        category: item.category,
+        folder: item.folder,
+        associatedEntityType: item.associatedEntityType,
+        associatedEntityId: item.associatedEntityId,
+      });
     }
     const auditId = generateClientAuditLogId();
     batch.set(

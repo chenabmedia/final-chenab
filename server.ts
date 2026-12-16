@@ -5,7 +5,15 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { isValidEmailAddress } from './src/lib/validation';
+import { isPrimaryOwnerEmail } from './src/lib/adminRbac';
 import { createCorsMiddleware } from './src/server/corsConfig';
+import {
+  AdminValidationError,
+  MediaForbiddenError,
+  MediaNotFoundError,
+  logServerError,
+  sendSafeErrorResponse,
+} from './src/server/errorHandling';
 import {
   deleteCmsEntityAdminSdk,
   deleteMediaRecordFromAdminSdk,
@@ -14,6 +22,7 @@ import {
   checkAdminSdkFirestoreAccess,
   deleteAdminAccountAdminSdk,
   dryRunMigrationAdminSdk,
+  getAdminSdkCredentialStatus,
   isPermissionDeniedError,
   migrateRecordsNonDestructiveAdminSdk,
   readAdminWorkspaceFromAdminSdk,
@@ -186,7 +195,10 @@ async function requireFirebaseAdmin(
   const token = extractBearerToken(req);
   const verified = await verifyFirebaseAdminToken(token);
   if (!verified.ok) {
-    res.status(verified.status).json({ error: verified.error });
+    res.status(verified.status).json({
+      code: verified.code,
+      error: verified.error,
+    });
     return;
   }
   req.adminActor = verified.actor;
@@ -460,11 +472,11 @@ export async function createAppServer() {
   app.get('/api/admin/auth/status', async (req, res) => {
     const token = extractBearerToken(req);
     const ikStatus = getImageKitServerStatus();
+    const credStatus = getAdminSdkCredentialStatus();
     const fsAccess = await checkAdminSdkFirestoreAccess();
 
     if (!fsAccess.ready) {
-      const sanitizedDiag = (fsAccess.error ?? 'unavailable').replace(/\s+/g, ' ').slice(0, 180);
-      console.warn(`[auth-status] Admin SDK Firestore unavailable: ${sanitizedDiag}`);
+      logServerError('auth-status', fsAccess.error ?? 'Admin SDK Firestore unavailable');
     }
 
     if (!token) {
@@ -478,6 +490,7 @@ export async function createAppServer() {
         imagekitConfigured: ikStatus.configured,
         imagekitEndpointHost: ikStatus.endpointHost,
         adminSdkFirestoreReady: fsAccess.ready,
+        adminSdkCredentialsValid: credStatus.valid,
       });
       return;
     }
@@ -494,6 +507,7 @@ export async function createAppServer() {
         imagekitConfigured: ikStatus.configured,
         imagekitEndpointHost: ikStatus.endpointHost,
         adminSdkFirestoreReady: fsAccess.ready,
+        adminSdkCredentialsValid: credStatus.valid,
       });
       return;
     }
@@ -512,6 +526,7 @@ export async function createAppServer() {
       imagekitConfigured: ikStatus.configured,
       imagekitEndpointHost: ikStatus.endpointHost,
       adminSdkFirestoreReady: fsAccess.ready,
+      adminSdkCredentialsValid: credStatus.valid,
       adminSdkFirestoreError: fsAccess.ready
         ? undefined
         : 'Admin SDK Firestore access unavailable.',
@@ -525,8 +540,9 @@ export async function createAppServer() {
     requireFirebaseAdmin,
     requireRoles('super_admin'),
     async (req: AuthenticatedRequest, res) => {
-      if (!req.adminActor?.isBootstrapped) {
+      if (!req.adminActor?.isBootstrapped || !isPrimaryOwnerEmail(req.adminActor.email)) {
         res.status(403).json({
+          code: 'SUPER_ADMIN_OWNERSHIP_REQUIRED',
           error: 'Only the designated primary owner account may run super_admin bootstrap.',
         });
         return;
@@ -535,6 +551,10 @@ export async function createAppServer() {
         const result = await bootstrapSuperAdminAdminSdk(req.adminActor);
         res.json({ ...result, firestoreSynced: true });
       } catch (error) {
+        if (error instanceof AdminValidationError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
         if (isPermissionDeniedError(error)) {
           sendAdminSdkIamError(
             res,
@@ -542,8 +562,12 @@ export async function createAppServer() {
           );
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Super admin bootstrap failed.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'SUPER_ADMIN_BOOTSTRAP_FAILED',
+          message: 'Super admin bootstrap failed.',
+          context: 'bootstrap-super-admin',
+          error,
         });
       }
     }
@@ -558,6 +582,7 @@ export async function createAppServer() {
       res.json({
         ...workspace,
         admins: actorRole === 'editor' ? [] : workspace.admins,
+        auditLogs: actorRole === 'editor' ? [] : workspace.auditLogs,
         via: 'admin-sdk',
       });
     } catch (error) {
@@ -568,8 +593,12 @@ export async function createAppServer() {
         );
         return;
       }
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to load Firestore admin workspace.',
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'WORKSPACE_LOAD_FAILED',
+        message: 'Failed to load Firestore admin workspace.',
+        context: 'admin-workspace',
+        error,
       });
     }
   });
@@ -607,8 +636,12 @@ export async function createAppServer() {
           );
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Migration dry-run failed.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'MIGRATION_DRY_RUN_FAILED',
+          message: 'Migration dry-run failed.',
+          context: 'migration-dry-run',
+          error,
         });
       }
     }
@@ -643,8 +676,12 @@ export async function createAppServer() {
           );
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Non-destructive migration failed.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'MIGRATION_FAILED',
+          message: 'Non-destructive migration failed.',
+          context: 'migration-execute',
+          error,
         });
       }
     }
@@ -722,11 +759,15 @@ export async function createAppServer() {
           res.status(error.status).json({ code: error.code, error: error.message });
           return;
         }
-        const message = error instanceof Error ? error.message : 'Image upload failed.';
-        const status = message.startsWith('ImageKit ') ? 502 : 400;
-        res.status(status).json({
-          code: status === 502 ? 'IMAGEKIT_UPLOAD_FAILED' : 'UPLOAD_FAILED',
-          error: message,
+        const isImageKitErr = error instanceof Error && error.message.startsWith('ImageKit ');
+        sendSafeErrorResponse(res, {
+          status: isImageKitErr ? 502 : 500,
+          code: isImageKitErr ? 'IMAGEKIT_UPLOAD_FAILED' : 'UPLOAD_FAILED',
+          message: isImageKitErr
+            ? 'ImageKit upload service rejected or failed the request.'
+            : 'Image upload failed.',
+          context: 'media-upload',
+          error,
         });
       }
     }
@@ -807,11 +848,15 @@ export async function createAppServer() {
           res.status(error.status).json({ code: error.code, error: error.message });
           return;
         }
-        const message = error instanceof Error ? error.message : 'Failed to replace image.';
-        const status = message.startsWith('ImageKit ') ? 502 : 400;
-        res.status(status).json({
-          code: status === 502 ? 'IMAGEKIT_UPLOAD_FAILED' : 'UPLOAD_FAILED',
-          error: message,
+        const isImageKitErr = error instanceof Error && error.message.startsWith('ImageKit ');
+        sendSafeErrorResponse(res, {
+          status: isImageKitErr ? 502 : 500,
+          code: isImageKitErr ? 'IMAGEKIT_UPLOAD_FAILED' : 'MEDIA_REPLACE_FAILED',
+          message: isImageKitErr
+            ? 'ImageKit upload service rejected or failed the replacement request.'
+            : 'Failed to replace image.',
+          context: 'media-replace',
+          error,
         });
       }
     }
@@ -834,19 +879,31 @@ export async function createAppServer() {
 
     const sanitizedItem = validation.item;
     try {
-      await updateMediaItemInAdminSdk(
+      const savedItem = await updateMediaItemInAdminSdk(
         sanitizedItem,
         req.adminActor!,
         `Updated metadata for "${sanitizedItem.displayName}" (${targetId})`
       );
-      res.json({ item: sanitizedItem, firestoreSynced: true });
+      res.json({ item: savedItem, firestoreSynced: true });
     } catch (error) {
+      if (error instanceof MediaForbiddenError) {
+        res.status(error.status).json({ code: error.code, error: error.message });
+        return;
+      }
+      if (error instanceof MediaNotFoundError) {
+        res.status(error.status).json({ code: error.code, error: error.message });
+        return;
+      }
       if (isPermissionDeniedError(error)) {
         sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
         return;
       }
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to update media metadata.',
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'MEDIA_UPDATE_FAILED',
+        message: 'Failed to update media metadata.',
+        context: 'media-patch',
+        error,
       });
     }
   });
@@ -904,11 +961,12 @@ export async function createAppServer() {
         try {
           await deleteRemoteImageKitFile(imagekitFileId);
         } catch (error) {
-          res.status(502).json({
-            error:
-              error instanceof Error
-                ? error.message
-                : 'Remote ImageKit deletion failed; Firestore metadata preserved.',
+          sendSafeErrorResponse(res, {
+            status: 502,
+            code: 'IMAGEKIT_DELETE_FAILED',
+            message: 'Remote ImageKit deletion failed; Firestore metadata preserved.',
+            context: 'media-delete-remote',
+            error,
           });
           return;
         }
@@ -929,8 +987,12 @@ export async function createAppServer() {
             return;
           }
           if (!isPermissionDeniedError(fsError) || !allowPreviewClientFallback) {
-            res.status(500).json({
-              error: fsError instanceof Error ? fsError.message : 'Failed to delete Firestore metadata.',
+            sendSafeErrorResponse(res, {
+              status: 500,
+              code: 'MEDIA_DELETE_FAILED',
+              message: 'Failed to delete Firestore media metadata.',
+              context: 'media-delete',
+              error: fsError,
             });
             return;
           }
@@ -968,8 +1030,12 @@ export async function createAppServer() {
         sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
         return;
       }
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to save CMS draft.',
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'CMS_DRAFT_SAVE_FAILED',
+        message: 'Failed to save CMS draft.',
+        context: 'cms-draft',
+        error,
       });
     }
   });
@@ -1003,8 +1069,12 @@ export async function createAppServer() {
           sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Failed to publish CMS changes.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CMS_PUBLISH_FAILED',
+          message: 'Failed to publish CMS changes.',
+          context: 'cms-publish',
+          error,
         });
       }
     }
@@ -1035,8 +1105,12 @@ export async function createAppServer() {
             sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
             return;
           }
-          res.status(500).json({
-            error: error instanceof Error ? error.message : 'Failed to delete record.',
+          sendSafeErrorResponse(res, {
+            status: 500,
+            code: 'ENTITY_DELETE_FAILED',
+            message: 'Failed to delete record.',
+            context: `delete-${entityType}`,
+            error,
           });
         }
       }
@@ -1071,8 +1145,12 @@ export async function createAppServer() {
         sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
         return;
       }
-      res.status(500).json({
-        error: error instanceof Error ? error.message : 'Failed to update demo submission.',
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'DEMO_UPDATE_FAILED',
+        message: 'Failed to update demo submission.',
+        context: 'demo-patch',
+        error,
       });
     }
   });
@@ -1116,8 +1194,12 @@ export async function createAppServer() {
           sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Failed to update ticket order.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'TICKET_UPDATE_FAILED',
+          message: 'Failed to update ticket order.',
+          context: 'ticket-patch',
+          error,
         });
       }
     }
@@ -1183,8 +1265,12 @@ export async function createAppServer() {
           sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
           return;
         }
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Failed to update payment record.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'PAYMENT_UPDATE_FAILED',
+          message: 'Failed to update payment record.',
+          context: 'payment-patch',
+          error,
         });
       }
     }
@@ -1195,6 +1281,14 @@ export async function createAppServer() {
     requireFirebaseAdmin,
     requireRoles('super_admin'),
     async (req: AuthenticatedRequest, res) => {
+      if (!req.adminActor?.isBootstrapped || !isPrimaryOwnerEmail(req.adminActor.email)) {
+        res.status(403).json({
+          code: 'SUPER_ADMIN_OWNERSHIP_REQUIRED',
+          error: 'Only the designated primary owner account can manage administrator roles.',
+        });
+        return;
+      }
+
       const { uid, email, displayName, role, active } = req.body as {
         uid?: string;
         email?: string;
@@ -1217,6 +1311,14 @@ export async function createAppServer() {
       }
 
       const normalizedEmail = email.trim().toLowerCase();
+      if (!isPrimaryOwnerEmail(normalizedEmail) && role === 'super_admin') {
+        res.status(400).json({
+          code: 'SUPER_ADMIN_ROLE_RESTRICTED',
+          error: 'Only the designated primary owner account may hold the super_admin role.',
+        });
+        return;
+      }
+
       try {
         await upsertAdminAccountAdminSdk({
           uid,
@@ -1228,12 +1330,20 @@ export async function createAppServer() {
         });
         res.json({ ok: true, firestoreSynced: true });
       } catch (error) {
+        if (error instanceof AdminValidationError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
         if (isPermissionDeniedError(error)) {
           sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
           return;
         }
-        res.status(400).json({
-          error: error instanceof Error ? error.message : 'Failed to save admin account.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'ADMIN_SAVE_FAILED',
+          message: 'Failed to save admin account.',
+          context: 'admin-upsert',
+          error,
         });
       }
     }
@@ -1244,6 +1354,14 @@ export async function createAppServer() {
     requireFirebaseAdmin,
     requireRoles('super_admin'),
     async (req: AuthenticatedRequest, res) => {
+      if (!req.adminActor?.isBootstrapped || !isPrimaryOwnerEmail(req.adminActor.email)) {
+        res.status(403).json({
+          code: 'SUPER_ADMIN_OWNERSHIP_REQUIRED',
+          error: 'Only the designated primary owner account can remove administrator accounts.',
+        });
+        return;
+      }
+
       const targetUid = req.params.uid;
       if (!isValidDocId(targetUid)) {
         res.status(400).json({ error: 'Invalid administrator UID.' });
@@ -1253,12 +1371,20 @@ export async function createAppServer() {
         await deleteAdminAccountAdminSdk(targetUid, req.adminActor!);
         res.json({ ok: true, firestoreSynced: true });
       } catch (error) {
+        if (error instanceof AdminValidationError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
         if (isPermissionDeniedError(error)) {
           sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
           return;
         }
-        res.status(400).json({
-          error: error instanceof Error ? error.message : 'Failed to delete admin account.',
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'ADMIN_DELETE_FAILED',
+          message: 'Failed to delete admin account.',
+          context: 'admin-delete',
+          error,
         });
       }
     }
@@ -1266,7 +1392,35 @@ export async function createAppServer() {
 
   // Ensure unknown /api/* routes return JSON 404 rather than falling through to SPA HTML
   app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
+    res.status(404).json({ code: 'NOT_FOUND', error: 'API endpoint not found.' });
+  });
+
+  // Final Express 4-argument JSON error middleware (handles malformed JSON, >2MB bodies, and unexpected throws without leaking internals)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+
+    const errObj = err as { type?: string; status?: number; statusCode?: number };
+    if (errObj?.type === 'entity.parse.failed' || (err instanceof SyntaxError && errObj?.status === 400)) {
+      res.status(400).json({
+        code: 'INVALID_JSON_PAYLOAD',
+        error: 'Malformed JSON request body.',
+      });
+      return;
+    }
+
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413 || errObj?.statusCode === 413) {
+      res.status(413).json({
+        code: 'PAYLOAD_TOO_LARGE',
+        error: 'Request payload exceeds the 2 MB limit.',
+      });
+      return;
+    }
+
+    logServerError(`express-unhandled:${req.method} ${req.path}`, err);
+    res.status(500).json({
+      code: 'INTERNAL_SERVER_ERROR',
+      error: 'Unexpected server error.',
+    });
   });
 
   // --- Vite Dev Middleware / Production Static Hosting ---

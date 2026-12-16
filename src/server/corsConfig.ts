@@ -4,6 +4,8 @@ export const PRODUCTION_ALLOWED_ORIGINS = [
   'https://chenabmedia.in',
   'https://www.chenabmedia.in',
   'https://admin.chenabmedia.in',
+  'https://chenab-media-production.web.app',
+  'https://chenab-media-production.firebaseapp.com',
 ] as const;
 
 const DEV_LOCAL_ALLOWED_ORIGINS = [

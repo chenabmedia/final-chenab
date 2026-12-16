@@ -1,18 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateAdminAccountMutation } from './adminRbac';
+import {
+  BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+  isPrimaryOwnerEmail,
+  SOLE_SUPER_ADMIN_EMAIL,
+  validateAdminAccountMutation,
+} from './adminRbac';
 
-const SUPER_ADMIN_A = {
+const OWNER = {
   uid: 'uid-owner-01',
   email: 'shahtohid722@gmail.com',
   role: 'super_admin' as const,
   active: true,
 };
 
-const SUPER_ADMIN_B = {
-  uid: 'uid-coowner-02',
+const ROGUE_SUPER = {
+  uid: 'uid-rogue-02',
   email: 'coowner@chenabmedia.in',
   role: 'super_admin' as const,
+  active: true,
+};
+
+const ADMIN_B = {
+  uid: 'uid-admin-02',
+  email: 'manager@chenabmedia.in',
+  role: 'admin' as const,
   active: true,
 };
 
@@ -23,8 +35,15 @@ const EDITOR_C = {
   active: true,
 };
 
-test('blocks non-super_admin from escalating or modifying admin roles', () => {
-  const result = validateAdminAccountMutation({
+test('locks sole super_admin ownership constants to shahtohid722@gmail.com', () => {
+  assert.equal(SOLE_SUPER_ADMIN_EMAIL, 'shahtohid722@gmail.com');
+  assert.equal(BOOTSTRAPPED_SUPER_ADMIN_EMAIL, 'shahtohid722@gmail.com');
+  assert.equal(isPrimaryOwnerEmail('Shahtohid722@GMAIL.com '), true);
+  assert.equal(isPrimaryOwnerEmail('admin@chenabmedia.in'), false);
+});
+
+test('blocks non-owner accounts (including rogue super_admin or editor) from mutating admin roles', () => {
+  const editorEscalation = validateAdminAccountMutation({
     actorUid: EDITOR_C.uid,
     actorEmail: EDITOR_C.email,
     actorRole: 'editor',
@@ -33,149 +52,159 @@ test('blocks non-super_admin from escalating or modifying admin roles', () => {
     nextRole: 'super_admin',
     nextActive: true,
     action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, EDITOR_C],
+    existingAdmins: [OWNER, EDITOR_C],
   });
-  assert.equal(result.allowed, false);
-  assert.match(result.reason ?? '', /Only a super_admin/i);
-});
+  assert.equal(editorEscalation.allowed, false);
+  assert.match(editorEscalation.reason ?? '', /primary owner/i);
 
-test('prevents super_admin from demoting or suspending themselves', () => {
-  const demote = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
+  const rogueActorResult = validateAdminAccountMutation({
+    actorUid: ROGUE_SUPER.uid,
+    actorEmail: ROGUE_SUPER.email,
     actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_B.uid,
-    targetEmail: SUPER_ADMIN_B.email,
+    targetUid: EDITOR_C.uid,
+    targetEmail: EDITOR_C.email,
     nextRole: 'admin',
     nextActive: true,
     action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
+    existingAdmins: [OWNER, ROGUE_SUPER, EDITOR_C],
+    bootstrappedEmail: ROGUE_SUPER.email, // must be ignored
   });
-  assert.equal(demote.allowed, false);
-  assert.match(demote.reason ?? '', /cannot demote or suspend your own/i);
+  assert.equal(rogueActorResult.allowed, false);
+  assert.match(rogueActorResult.reason ?? '', /primary owner/i);
+});
 
-  const suspend = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
+test('prevents anyone from assigning super_admin to another account or overriding owner via bootstrappedEmail', () => {
+  const promoteAdmin = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
     actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_B.uid,
-    targetEmail: SUPER_ADMIN_B.email,
+    targetUid: ADMIN_B.uid,
+    targetEmail: ADMIN_B.email,
+    nextRole: 'super_admin',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER, ADMIN_B],
+  });
+  assert.equal(promoteAdmin.allowed, false);
+  assert.match(promoteAdmin.reason ?? '', /super_admin role/i);
+
+  const createSecondSuper = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
+    actorRole: 'super_admin',
+    targetUid: 'uid-new-super',
+    targetEmail: 'second@chenabmedia.in',
+    nextRole: 'super_admin',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER],
+    bootstrappedEmail: 'second@chenabmedia.in',
+  });
+  assert.equal(createSecondSuper.allowed, false);
+});
+
+test('prevents demoting, suspending, changing email, or deleting the sole primary owner', () => {
+  const selfDemoteOwner = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
+    actorRole: 'super_admin',
+    targetUid: OWNER.uid,
+    targetEmail: OWNER.email,
+    nextRole: 'admin',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER],
+  });
+  assert.equal(selfDemoteOwner.allowed, false);
+  assert.match(selfDemoteOwner.reason ?? '', /primary owner/i);
+
+  const selfSuspendOwner = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
+    actorRole: 'super_admin',
+    targetUid: OWNER.uid,
+    targetEmail: OWNER.email,
     nextRole: 'super_admin',
     nextActive: false,
     action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
+    existingAdmins: [OWNER],
   });
-  assert.equal(suspend.allowed, false);
-});
-
-test('prevents another super_admin from demoting, suspending, or deleting bootstrapped owner', () => {
-  const demoteOwner = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
-    actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_A.uid,
-    targetEmail: SUPER_ADMIN_A.email,
-    nextRole: 'editor',
-    nextActive: true,
-    action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
-  });
-  assert.equal(demoteOwner.allowed, false);
-  assert.match(demoteOwner.reason ?? '', /bootstrapped primary super_admin/i);
+  assert.equal(selfSuspendOwner.allowed, false);
 
   const deleteOwner = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
     actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_A.uid,
-    targetEmail: SUPER_ADMIN_A.email,
+    targetUid: OWNER.uid,
+    targetEmail: OWNER.email,
     action: 'delete',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
+    existingAdmins: [OWNER],
   });
   assert.equal(deleteOwner.allowed, false);
-});
 
-test('prevents deleting or demoting the last active super_admin', () => {
-  const result = validateAdminAccountMutation({
-    actorUid: 'uid-system-check',
-    actorEmail: 'other@chenabmedia.in',
+  const changeOwnerEmail = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
     actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_B.uid,
-    targetEmail: SUPER_ADMIN_B.email,
-    action: 'delete',
-    existingAdmins: [SUPER_ADMIN_B, EDITOR_C],
-    bootstrappedEmail: 'different@chenabmedia.in',
+    targetUid: OWNER.uid,
+    targetEmail: 'attacker@evil.com',
+    nextRole: 'super_admin',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER],
   });
-  assert.equal(result.allowed, false);
-  assert.match(result.reason ?? '', /last active super_admin/i);
+  assert.equal(changeOwnerEmail.allowed, false);
+  assert.match(changeOwnerEmail.reason ?? '', /email cannot be changed/i);
+
+  const duplicateOwnerEmailUid = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
+    actorRole: 'super_admin',
+    targetUid: 'uid-spoof-999',
+    targetEmail: OWNER.email,
+    nextRole: 'admin',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER],
+  });
+  assert.equal(duplicateOwnerEmailUid.allowed, false);
 });
 
-test('allows super_admin to add, update, and remove non-protected team members', () => {
-  const addEditor = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_A.uid,
-    actorEmail: SUPER_ADMIN_A.email,
+test('allows sole primary owner to assign admin or editor roles and remove team members', () => {
+  const addAdmin = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
     actorRole: 'super_admin',
     targetUid: 'uid-new-04',
     targetEmail: 'manager@chenabmedia.in',
     nextRole: 'admin',
     nextActive: true,
     action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A],
+    existingAdmins: [OWNER],
+  });
+  assert.equal(addAdmin.allowed, true);
+
+  const addEditor = validateAdminAccountMutation({
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
+    actorRole: 'super_admin',
+    targetUid: EDITOR_C.uid,
+    targetEmail: EDITOR_C.email,
+    nextRole: 'editor',
+    nextActive: true,
+    action: 'upsert',
+    existingAdmins: [OWNER],
   });
   assert.equal(addEditor.allowed, true);
 
   const removeEditor = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_A.uid,
-    actorEmail: SUPER_ADMIN_A.email,
+    actorUid: OWNER.uid,
+    actorEmail: OWNER.email,
     actorRole: 'super_admin',
     targetUid: EDITOR_C.uid,
     targetEmail: EDITOR_C.email,
     action: 'delete',
-    existingAdmins: [SUPER_ADMIN_A, EDITOR_C],
+    existingAdmins: [OWNER, EDITOR_C],
   });
   assert.equal(removeEditor.allowed, true);
 });
-
-test('keeps primary owner identity immutable against email changes, cross-admin edits, and duplicate UID claims', () => {
-  const changeOwnerEmail = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_A.uid,
-    actorEmail: SUPER_ADMIN_A.email,
-    actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_A.uid,
-    targetEmail: 'attacker@evil.com',
-    nextRole: 'super_admin',
-    nextActive: true,
-    action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
-  });
-  assert.equal(changeOwnerEmail.allowed, false);
-  assert.match(changeOwnerEmail.reason ?? '', /email cannot be changed/i);
-
-  const crossAdminEditOwner = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
-    actorRole: 'super_admin',
-    targetUid: SUPER_ADMIN_A.uid,
-    targetEmail: SUPER_ADMIN_A.email,
-    nextRole: 'super_admin',
-    nextActive: true,
-    action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
-  });
-  assert.equal(crossAdminEditOwner.allowed, false);
-  assert.match(crossAdminEditOwner.reason ?? '', /primary owner/i);
-
-  const duplicateOwnerEmailUid = validateAdminAccountMutation({
-    actorUid: SUPER_ADMIN_B.uid,
-    actorEmail: SUPER_ADMIN_B.email,
-    actorRole: 'super_admin',
-    targetUid: 'uid-spoof-999',
-    targetEmail: SUPER_ADMIN_A.email,
-    nextRole: 'super_admin',
-    nextActive: true,
-    action: 'upsert',
-    existingAdmins: [SUPER_ADMIN_A, SUPER_ADMIN_B],
-  });
-  assert.equal(duplicateOwnerEmailUid.allowed, false);
-});
-

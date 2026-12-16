@@ -4,10 +4,10 @@ import { MediaFrame } from '../components/MediaFrame';
 import { PageHeader } from '../components/PageHeader';
 import { useCms } from '../lib/cmsContext';
 import {
-  buildRazorpayOrderIntent,
-  getRazorpayGatewayStatus,
-  type RazorpayOrderIntent,
-} from '../lib/payments/razorpayAdapter';
+  buildProviderNeutralOrderIntent,
+  getActivePaymentGatewayStatus,
+  type TicketPaymentOrderIntent,
+} from '../lib/payments/paymentGateway';
 import { Link } from '../lib/router';
 import {
   calculateTicketOrder,
@@ -20,7 +20,7 @@ import type { TicketBookingInput } from '../types/domain';
 
 interface PreparedReservation {
   referenceId: string;
-  intent: RazorpayOrderIntent;
+  intent: TicketPaymentOrderIntent;
   categoryName: string;
   subtotalInr: number;
 }
@@ -30,7 +30,7 @@ export function TicketPage() {
   const event = cms.ticketedEvent;
   const categories = event?.categories ?? [];
   const hasPublishedEvent = Boolean(event?.title?.trim()) && categories.length > 0;
-  const gatewayStatus = useMemo(() => getRazorpayGatewayStatus(), []);
+  const gatewayStatus = useMemo(() => getActivePaymentGatewayStatus(), []);
 
   const [booking, setBooking] = useState<TicketBookingInput>({
     categoryId: categories[0]?.id ?? '',
@@ -106,7 +106,12 @@ export function TicketPage() {
       return;
     }
 
-    const intent = buildRazorpayOrderIntent(event.id, booking, summary);
+    const intent = buildProviderNeutralOrderIntent(
+      event.id,
+      booking,
+      summary,
+      gatewayStatus.provider
+    );
     setReservation({
       referenceId: createReferenceCode('CHN-TKT'),
       intent,
@@ -210,7 +215,7 @@ export function TicketPage() {
             </div>
           </div>
 
-          {/* Right Column: Ticket Tiers + Attendee Booking + Razorpay-Ready Checkout */}
+          {/* Right Column: Ticket Tiers + Attendee Booking + Provider-Independent Checkout Readiness */}
           <div className="lg:col-span-7">
             {/* Step 1: Ticket Categories */}
             <div>
@@ -462,9 +467,10 @@ export function TicketPage() {
                     ).
                   </p>
                   <p className="mt-2 text-xs leading-relaxed text-[#888888]">
-                    Online Razorpay checkout is currently awaiting merchant verification. No payment
-                    has been charged and no card or UPI details were collected. Once ticketing opens
-                    for official dates, checkout will issue your digital QR pass by email.
+                    Online checkout is disabled until CHENAB Media selects an approved payment
+                    gateway and completes merchant verification. No payment has been charged and no
+                    card or UPI details were collected. Once ticketing opens for official dates,
+                    checkout will issue your digital QR pass by email.
                   </p>
                 </div>
               ) : null}

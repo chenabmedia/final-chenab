@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SAMPLE_RELEASES, SAMPLE_TICKETED_EVENT } from '../data/sampleCatalog';
 import {
-  buildRazorpayOrderIntent,
-  getRazorpayGatewayStatus,
-} from './payments/razorpayAdapter';
+  buildProviderNeutralOrderIntent,
+  getActivePaymentGatewayStatus,
+} from './payments/paymentGateway';
 import { getRouteMeta, normalizePathname, ROUTE_METADATA } from './seo';
 import {
   calculateTicketOrder,
@@ -125,7 +125,7 @@ test('calculateTicketOrder computes accurate INR totals and enforces order caps'
   assert.equal(calculateTicketOrder(categories, 'tier-unknown', 1), null);
 });
 
-test('validateTicketBooking validates attendee details and Razorpay adapter converts to paise', () => {
+test('validateTicketBooking validates attendee details and provider-neutral gateway builds paise intent cleanly', () => {
   const categories = SAMPLE_TICKETED_EVENT.categories;
   const bookingErrors = validateTicketBooking(
     {
@@ -154,12 +154,16 @@ test('validateTicketBooking validates attendee details and Razorpay adapter conv
   const summary = calculateTicketOrder(categories, validBooking.categoryId, validBooking.quantity);
   assert.ok(summary);
 
-  const intent = buildRazorpayOrderIntent(SAMPLE_TICKETED_EVENT.id, validBooking, summary);
+  const intent = buildProviderNeutralOrderIntent(SAMPLE_TICKETED_EVENT.id, validBooking, summary);
   assert.equal(intent.amountSubunitsPaise, 799 * 2 * 100);
   assert.equal(intent.currency, 'INR');
+  assert.equal(intent.provider, null);
 
-  assert.equal(getRazorpayGatewayStatus('').configured, false);
-  assert.equal(getRazorpayGatewayStatus('rzp_test_123456').configured, true);
+  const defaultStatus = getActivePaymentGatewayStatus({ provider: '', checkoutEnabled: false });
+  assert.equal(defaultStatus.configured, false);
+  assert.equal(defaultStatus.checkoutEnabled, false);
+  assert.equal(defaultStatus.provider, null);
+  assert.equal(defaultStatus.mode, 'approval-pending');
 });
 
 test('SEO metadata covers all 11 required CHENAB Media routes', () => {

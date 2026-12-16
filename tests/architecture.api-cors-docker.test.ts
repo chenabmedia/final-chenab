@@ -120,13 +120,22 @@ test('CORS origin allowlist unit validation rejects wildcards, unknown domains, 
   const prodSet = buildAllowedCorsOriginSet({
     isProd: true,
     extraOriginsEnv:
-      'https://chenab-media-production.web.app, http://insecure.example.com, *, https://bad.example.com/path',
+      'https://chenab-media-production.web.app, https://chenab-media-production.firebaseapp.com, http://insecure.example.com, *, https://bad.example.com/path',
   });
 
   for (const requiredOrigin of PRODUCTION_ALLOWED_ORIGINS) {
     assert.equal(prodSet.has(requiredOrigin), true);
   }
   assert.equal(prodSet.has('https://chenab-media-production.web.app'), true);
+  assert.equal(prodSet.has('https://chenab-media-production.firebaseapp.com'), true);
+  assert.equal(
+    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-production.web.app'),
+    true
+  );
+  assert.equal(
+    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-production.firebaseapp.com'),
+    true
+  );
   assert.equal(prodSet.has('http://insecure.example.com'), false);
   assert.equal(prodSet.has('http://localhost:3000'), false);
 
@@ -134,6 +143,14 @@ test('CORS origin allowlist unit validation rejects wildcards, unknown domains, 
   assert.equal(resolveAllowedCorsOrigin('https://chenabmedia.in', prodSet), 'https://chenabmedia.in');
   assert.equal(resolveAllowedCorsOrigin('https://www.chenabmedia.in', prodSet), 'https://www.chenabmedia.in');
   assert.equal(resolveAllowedCorsOrigin('https://admin.chenabmedia.in', prodSet), 'https://admin.chenabmedia.in');
+  assert.equal(
+    resolveAllowedCorsOrigin('https://chenab-media-production.web.app', prodSet),
+    'https://chenab-media-production.web.app'
+  );
+  assert.equal(
+    resolveAllowedCorsOrigin('https://chenab-media-production.firebaseapp.com', prodSet),
+    'https://chenab-media-production.firebaseapp.com'
+  );
   assert.equal(resolveAllowedCorsOrigin('https://evil.example.com', prodSet), null);
   assert.equal(resolveAllowedCorsOrigin('https://chenabmedia.in.evil.com', prodSet), null);
   assert.equal(resolveAllowedCorsOrigin('null', prodSet), null);

@@ -7,7 +7,7 @@ import {
   computeCenteredCropRect,
   validateImageDimensions,
 } from '../src/lib/mediaValidation';
-import { getRazorpayGatewayStatus } from '../src/lib/payments/razorpayAdapter';
+import { getActivePaymentGatewayStatus } from '../src/lib/payments/paymentGateway';
 import { resolveEntityPublishStatus } from '../src/server/firebaseAdmin';
 import { validateAndSanitizeCmsPayload } from '../src/server/payloadValidation';
 import type { CmsState } from '../src/types/media';
@@ -293,11 +293,12 @@ test('mediaValidation validates pixel bounds and computes centered & panned crop
   assert.equal(zoomedRight.sy, 250);
 });
 
-test('getRazorpayGatewayStatus stays read-only and merchant-pending without live public key', () => {
-  const status = getRazorpayGatewayStatus('');
-  assert.equal(status.provider, 'razorpay');
+test('getActivePaymentGatewayStatus stays disabled and provider-independent by default', () => {
+  const status = getActivePaymentGatewayStatus({ provider: '', checkoutEnabled: false });
+  assert.equal(status.provider, null);
   assert.equal(status.configured, false);
-  assert.equal(status.mode, 'merchant-pending');
+  assert.equal(status.checkoutEnabled, false);
+  assert.equal(status.mode, 'approval-pending');
 });
 
 test('New ticket, payment, and CMS delete Express routes require admin/super_admin RBAC and reject unauthenticated callers with 401', async () => {

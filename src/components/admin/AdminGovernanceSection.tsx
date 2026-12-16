@@ -106,9 +106,13 @@ export function AdminGovernanceSection({
     }
   };
 
+  const canManageAdmins =
+    actor.role === 'super_admin' &&
+    actor.email.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL;
+
   const handleAddOrUpdateAdmin = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (actor.role !== 'super_admin') return;
+    if (!canManageAdmins) return;
     setSavingAdmin(true);
     setNotice(null);
     setError(null);
@@ -119,7 +123,7 @@ export function AdminGovernanceSection({
         uid: newUid.trim(),
         email: newEmail.trim().toLowerCase(),
         displayName: newDisplayName.trim() || newEmail.trim(),
-        role: newRole,
+        role: newRole === 'admin' ? 'admin' : 'editor',
         active: true,
       });
       setNewUid('');
@@ -136,7 +140,7 @@ export function AdminGovernanceSection({
   };
 
   const handleToggleAdminActive = async (account: AdminAccount) => {
-    if (actor.role !== 'super_admin') return;
+    if (!canManageAdmins) return;
     setBusyId(account.uid);
     setNotice(null);
     setError(null);
@@ -187,7 +191,7 @@ export function AdminGovernanceSection({
 
   const handleRemoveAdmin = async (account: AdminAccount) => {
     if (
-      actor.role !== 'super_admin' ||
+      !canManageAdmins ||
       account.uid === actor.uid ||
       account.email.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL
     ) {
@@ -431,7 +435,7 @@ export function AdminGovernanceSection({
           </div>
         ) : null}
 
-        {isSuperAdmin ? (
+        {canManageAdmins ? (
           <form
             onSubmit={handleAddOrUpdateAdmin}
             className="border border-[#242424] bg-[#0D0D0D] p-6 space-y-5"
@@ -517,10 +521,10 @@ export function AdminGovernanceSection({
                   <option value="admin" className="bg-[#0A0A0A]">
                     admin (Publish &amp; Delete Media)
                   </option>
-                  <option value="super_admin" className="bg-[#0A0A0A]">
-                    super_admin (Full Governance)
-                  </option>
                 </select>
+                <p className="mt-1 font-mono text-[10px] text-[#777777]">
+                  super_admin is locked exclusively to {BOOTSTRAPPED_SUPER_ADMIN_EMAIL}.
+                </p>
               </div>
             </div>
 
@@ -535,7 +539,7 @@ export function AdminGovernanceSection({
         ) : (
           <div className="border border-[#242424] bg-[#0D0D0D] p-5 text-xs text-[#999999]">
             Signed in with role <span className="font-mono text-[#F5F5F5]">{actor.role}</span>.
-            Only <span className="font-mono text-[#F5F5F5]">super_admin</span> accounts can add or
+            Only the primary owner (<span className="font-mono text-[#F5F5F5]">{BOOTSTRAPPED_SUPER_ADMIN_EMAIL}</span>) can add or
             modify administrator permissions.
           </div>
         )}
@@ -580,7 +584,7 @@ export function AdminGovernanceSection({
                     </p>
                   </div>
 
-                  {isSuperAdmin && !isSelf && !isProtectedOwner ? (
+                  {canManageAdmins && !isSelf && !isProtectedOwner ? (
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"

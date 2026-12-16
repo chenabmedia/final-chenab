@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import type {
@@ -27,9 +27,17 @@ import type {
 } from '../types/media';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+  isPrimaryOwnerEmail,
+  SOLE_SUPER_ADMIN_EMAIL,
   validateAdminAccountMutation,
 } from '../lib/adminRbac';
 import type { FilteredMigrationPlan } from '../lib/migrationFilter';
+import {
+  AdminValidationError,
+  MediaForbiddenError,
+  MediaNotFoundError,
+  logServerError,
+} from './errorHandling';
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -44,7 +52,20 @@ export interface VerifiedAdminActor {
   isBootstrapped: boolean;
 }
 
-const DEFAULT_BOOTSTRAP_ADMIN_EMAIL = BOOTSTRAPPED_SUPER_ADMIN_EMAIL;
+export interface AdminSdkCredentialStatus {
+  mode: 'service_account_json' | 'adc' | 'invalid';
+  valid: boolean;
+  reason?: string;
+}
+
+export interface ParsedServiceAccountResult {
+  ok: true;
+  serviceAccount: ServiceAccount & {
+    project_id: string;
+    client_email: string;
+    private_key: string;
+  };
+}
 
 function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -60,11 +81,111 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig {
 
 const FIREBASE_CONFIG = loadFirebaseAppletConfig();
 
+export function parseAndValidateServiceAccountJson(
+  rawJson: string | undefined,
+  expectedProjectId: string = FIREBASE_CONFIG.projectId
+): ParsedServiceAccountResult | { ok: false; reason: string } {
+  if (!rawJson || !rawJson.trim()) {
+    return { ok: false, reason: 'FIREBASE_SERVICE_ACCOUNT_JSON is empty.' };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawJson.trim()) as Record<string, unknown>;
+  } catch {
+    return { ok: false, reason: 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'FIREBASE_SERVICE_ACCOUNT_JSON must be a JSON object.' };
+  }
+
+  if (parsed.type !== undefined && parsed.type !== 'service_account') {
+    return {
+      ok: false,
+      reason: 'FIREBASE_SERVICE_ACCOUNT_JSON must use type "service_account".',
+    };
+  }
+
+  const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
+  const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+  const rawPrivateKey = typeof parsed.private_key === 'string' ? parsed.private_key : '';
+  const normalizedPrivateKey = rawPrivateKey.replace(/\\n/g, '\n').trim();
+
+  if (!projectId) {
+    return { ok: false, reason: 'Service account JSON is missing project_id.' };
+  }
+  if (projectId !== expectedProjectId) {
+    return {
+      ok: false,
+      reason: `Service account project_id "${projectId}" does not match expected project "${expectedProjectId}".`,
+    };
+  }
+  if (!clientEmail || !clientEmail.includes('@')) {
+    return { ok: false, reason: 'Service account JSON is missing a valid client_email.' };
+  }
+  if (
+    !normalizedPrivateKey.includes('BEGIN') ||
+    !normalizedPrivateKey.includes('PRIVATE KEY') ||
+    !normalizedPrivateKey.includes('END')
+  ) {
+    return { ok: false, reason: 'Service account JSON is missing a valid PEM private_key.' };
+  }
+
+  return {
+    ok: true,
+    serviceAccount: {
+      projectId,
+      clientEmail,
+      privateKey: normalizedPrivateKey,
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: normalizedPrivateKey,
+    },
+  };
+}
+
+let adminSdkCredentialStatus: AdminSdkCredentialStatus = {
+  mode: 'adc',
+  valid: true,
+};
+
 function getOrInitAdminApp(): App {
   if (getApps().length > 0) {
     return getApp();
   }
-  // Uses Application Default Credentials (ADC) — never commits or expects service account key JSON files.
+
+  const rawServiceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (rawServiceAccountJson && rawServiceAccountJson.trim()) {
+    const validated = parseAndValidateServiceAccountJson(
+      rawServiceAccountJson,
+      FIREBASE_CONFIG.projectId
+    );
+    if (!validated.ok) {
+      adminSdkCredentialStatus = {
+        mode: 'invalid',
+        valid: false,
+        reason: validated.reason,
+      };
+      console.error(`[firebase-admin] ${validated.reason}`);
+      return initializeApp({
+        projectId: FIREBASE_CONFIG.projectId,
+      });
+    }
+    adminSdkCredentialStatus = {
+      mode: 'service_account_json',
+      valid: true,
+    };
+    return initializeApp({
+      credential: cert(validated.serviceAccount),
+      projectId: FIREBASE_CONFIG.projectId,
+    });
+  }
+
+  adminSdkCredentialStatus = {
+    mode: 'adc',
+    valid: true,
+  };
   return initializeApp({
     projectId: FIREBASE_CONFIG.projectId,
   });
@@ -80,8 +201,21 @@ export const adminDb: Firestore =
 export const SERVER_FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
 export const SERVER_FIRESTORE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
 
+export function getAdminSdkCredentialStatus(): AdminSdkCredentialStatus {
+  return { ...adminSdkCredentialStatus };
+}
+
+let loggedBootstrapOverrideWarning = false;
+
 export function getBootstrappedAdminEmail(): string {
-  return (process.env.BOOTSTRAP_ADMIN_EMAIL ?? DEFAULT_BOOTSTRAP_ADMIN_EMAIL).trim().toLowerCase();
+  const configured = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+  if (configured && configured !== SOLE_SUPER_ADMIN_EMAIL && !loggedBootstrapOverrideWarning) {
+    loggedBootstrapOverrideWarning = true;
+    console.warn(
+      `[rbac] Ignoring BOOTSTRAP_ADMIN_EMAIL override because sole super_admin ownership is locked to ${SOLE_SUPER_ADMIN_EMAIL}.`
+    );
+  }
+  return SOLE_SUPER_ADMIN_EMAIL;
 }
 
 export function isPermissionDeniedError(error: unknown): boolean {
@@ -97,6 +231,42 @@ export function isPermissionDeniedError(error: unknown): boolean {
     msg.includes('missing or insufficient permissions') ||
     msg.includes('could not refresh access token') ||
     msg.includes('unauthenticated')
+  );
+}
+
+export function isAdminSdkInfraError(error: unknown): boolean {
+  if (!error) return false;
+  const err = error as { code?: number | string; message?: string };
+  const code = String(err.code ?? '');
+  if (
+    code === 'app/invalid-credential' ||
+    code === 'app/network-error' ||
+    code === 'app/internal-error' ||
+    code === 'auth/internal-error' ||
+    code === 'PERMISSION_DENIED' ||
+    code === 'UNAVAILABLE' ||
+    code === '7' ||
+    code === '14'
+  ) {
+    return true;
+  }
+
+  const msg = String(err.message ?? '').toLowerCase();
+  return (
+    msg.includes('could not load the default credentials') ||
+    msg.includes('could not refresh access token') ||
+    msg.includes('failed to determine service account') ||
+    msg.includes('service account') ||
+    msg.includes('metadata') ||
+    msg.includes('credential implementation') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('error fetching access token') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('enotfound') ||
+    msg.includes('fetch failed')
   );
 }
 
@@ -123,12 +293,18 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<strin
 
 /**
  * Checks whether the server-side Firebase Admin SDK runtime identity currently
- * has IAM access to Firestore on the configured Firebase project.
+ * has valid credentials and IAM access to Firestore on the configured Firebase project.
  */
 export async function checkAdminSdkFirestoreAccess(): Promise<{
   ready: boolean;
   error?: string;
 }> {
+  if (!adminSdkCredentialStatus.valid) {
+    return {
+      ready: false,
+      error: adminSdkCredentialStatus.reason || 'Firebase Admin SDK credentials are invalid.',
+    };
+  }
   try {
     await adminDb.collection('sitePages').doc('published').get();
     return { ready: true };
@@ -153,21 +329,42 @@ export function shouldCheckRevokedTokens(env: NodeJS.ProcessEnv = process.env): 
 }
 
 /**
- * Verifies a Firebase Auth ID token (needs no IAM) and resolves the caller's
- * CHENAB Media RBAC role from Firestore admins/{uid} or the bootstrapped super-admin.
+ * Verifies a Firebase Auth ID token and resolves the caller's CHENAB Media RBAC role.
+ * - Sole permitted super_admin: shahtohid722@gmail.com (verified email).
+ * - Other admins/editors are resolved exclusively from Firestore admins/{uid}.
+ * - Legacy or rogue non-owner docs carrying role === 'super_admin' are rejected with 403.
+ * - Credential, ADC, and IAM infrastructure failures return 503 rather than misreporting 401.
  */
 export async function verifyFirebaseAdminToken(
   bearerToken: string | undefined,
   options?: {
     authClient?: Pick<Auth, 'verifyIdToken'>;
+    dbClient?: Pick<Firestore, 'collection'>;
+    credentialStatus?: AdminSdkCredentialStatus;
     env?: NodeJS.ProcessEnv;
   }
 ): Promise<
   | { ok: true; actor: VerifiedAdminActor; decoded: DecodedIdToken }
-  | { ok: false; status: 401 | 403; error: string }
+  | { ok: false; status: 401 | 403 | 503; code: string; error: string }
 > {
   if (!bearerToken) {
-    return { ok: false, status: 401, error: 'Administrator sign-in required.' };
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: 'Administrator sign-in required.',
+    };
+  }
+
+  const effectiveCredStatus = options?.credentialStatus ?? adminSdkCredentialStatus;
+  if (!effectiveCredStatus.valid) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'ADMIN_SDK_CREDENTIALS_INVALID',
+      error:
+        'Backend Firebase Admin SDK credentials are invalid or missing. Check server service account configuration.',
+    };
   }
 
   let decoded: DecodedIdToken;
@@ -175,8 +372,23 @@ export async function verifyFirebaseAdminToken(
     const checkRevoked = shouldCheckRevokedTokens(options?.env ?? process.env);
     const verifier = options?.authClient ?? adminAuth;
     decoded = await verifier.verifyIdToken(bearerToken, checkRevoked);
-  } catch {
-    return { ok: false, status: 401, error: 'Invalid or expired Firebase authentication token.' };
+  } catch (error) {
+    if (isAdminSdkInfraError(error)) {
+      logServerError('firebase-admin-auth', error);
+      return {
+        ok: false,
+        status: 503,
+        code: 'ADMIN_SDK_AUTH_UNAVAILABLE',
+        error:
+          'Backend Firebase Admin authentication verification is unavailable because server credentials or IAM permissions are missing.',
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_AUTH_TOKEN',
+      error: 'Invalid or expired Firebase authentication token.',
+    };
   }
 
   const email = (decoded.email ?? '').trim().toLowerCase();
@@ -184,6 +396,7 @@ export async function verifyFirebaseAdminToken(
     return {
       ok: false,
       status: 403,
+      code: 'VERIFIED_EMAIL_REQUIRED',
       error: 'A verified administrator email address is required.',
     };
   }
@@ -193,11 +406,11 @@ export async function verifyFirebaseAdminToken(
     email.split('@')[0] ||
     'CHENAB Admin';
 
-  const isBootstrapped = email === getBootstrappedAdminEmail();
+  const isPrimaryOwner = email === getBootstrappedAdminEmail();
+  const dbClient = options?.dbClient ?? adminDb;
 
-  // Check Firestore admins/{uid} registry when Admin SDK IAM is available
   try {
-    const snap = await adminDb.collection('admins').doc(decoded.uid).get();
+    const snap = await dbClient.collection('admins').doc(decoded.uid).get();
     if (snap.exists) {
       const data = snap.data() as {
         email?: string;
@@ -207,12 +420,17 @@ export async function verifyFirebaseAdminToken(
       };
       const docEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
       const emailMatches = Boolean(docEmail) && docEmail === email;
-      if (
-        emailMatches &&
-        data.active === true &&
-        data.role &&
-        ['super_admin', 'admin', 'editor'].includes(data.role)
-      ) {
+
+      if (!isPrimaryOwner && data.role === 'super_admin') {
+        return {
+          ok: false,
+          status: 403,
+          code: 'SUPER_ADMIN_OWNERSHIP_REQUIRED',
+          error: 'Only the designated primary owner account may hold super_admin privileges.',
+        };
+      }
+
+      if (isPrimaryOwner) {
         return {
           ok: true,
           decoded,
@@ -220,32 +438,50 @@ export async function verifyFirebaseAdminToken(
             uid: decoded.uid,
             email,
             displayName: data.displayName || displayName,
-            role: isBootstrapped ? 'super_admin' : data.role,
-            isBootstrapped,
+            role: 'super_admin',
+            isBootstrapped: true,
           },
         };
       }
-      if (!isBootstrapped) {
+
+      if (emailMatches && data.active === true && (data.role === 'admin' || data.role === 'editor')) {
         return {
-          ok: false,
-          status: 403,
-          error: 'Administrator account is inactive or unauthorized.',
+          ok: true,
+          decoded,
+          actor: {
+            uid: decoded.uid,
+            email,
+            displayName: data.displayName || displayName,
+            role: data.role,
+            isBootstrapped: false,
+          },
         };
       }
-    }
-  } catch (error) {
-    if (!isBootstrapped) {
+
       return {
         ok: false,
         status: 403,
-        error: isPermissionDeniedError(error)
-          ? 'Backend Firestore IAM access is not configured yet for non-bootstrapped admin lookup.'
-          : 'Unable to verify administrator role.',
+        code: 'ADMIN_UNAUTHORIZED',
+        error: 'Administrator account is inactive or unauthorized.',
+      };
+    }
+  } catch (error) {
+    if (!isPrimaryOwner) {
+      logServerError('firebase-admin-role-lookup', error);
+      return {
+        ok: false,
+        status: 503,
+        code:
+          isAdminSdkInfraError(error) || isPermissionDeniedError(error)
+            ? 'ADMIN_SDK_IAM_REQUIRED'
+            : 'ADMIN_ROLE_LOOKUP_FAILED',
+        error:
+          'Backend Firestore Admin SDK credentials or IAM permissions are unavailable for role verification.',
       };
     }
   }
 
-  if (isBootstrapped) {
+  if (isPrimaryOwner) {
     return {
       ok: true,
       decoded,
@@ -262,6 +498,7 @@ export async function verifyFirebaseAdminToken(
   return {
     ok: false,
     status: 403,
+    code: 'ADMIN_UNAUTHORIZED',
     error: 'This account is not authorized to access the CHENAB Admin Portal.',
   };
 }
@@ -384,6 +621,7 @@ export async function readAdminWorkspaceFromAdminSdk(
   auditLogs: AuditLogEntry[];
 }> {
   const includeAdminsRoster = actorRole === 'super_admin' || actorRole === 'admin';
+  const includeAuditLogs = actorRole === 'super_admin' || actorRole === 'admin';
   const [
     draftSnap,
     publishedSnap,
@@ -407,7 +645,9 @@ export async function readAdminWorkspaceFromAdminSdk(
     adminDb.collection('ticketOrders').orderBy('createdAt', 'desc').limit(100).get(),
     adminDb.collection('paymentTransactions').orderBy('createdAt', 'desc').limit(100).get(),
     includeAdminsRoster ? adminDb.collection('admins').limit(100).get() : Promise.resolve(null),
-    adminDb.collection('auditLogs').orderBy('createdAt', 'desc').limit(100).get(),
+    includeAuditLogs
+      ? adminDb.collection('auditLogs').orderBy('createdAt', 'desc').limit(100).get()
+      : Promise.resolve(null),
   ]);
 
   const allReleases = releasesSnap.docs
@@ -507,16 +747,18 @@ export async function readAdminWorkspaceFromAdminSdk(
         .sort((a, b) => a.email.localeCompare(b.email))
     : [];
 
-  const auditLogs = logsSnap.docs
-    .map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        ...(data as unknown as AuditLogEntry),
-        id: d.id,
-        createdAt: serializeTimestamp(data.createdAt),
-      };
-    })
-    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const auditLogs = logsSnap
+    ? logsSnap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            ...(data as unknown as AuditLogEntry),
+            id: d.id,
+            createdAt: serializeTimestamp(data.createdAt),
+          };
+        })
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    : [];
 
   return {
     draftCms: mapSiteDoc(draftSnap, false) ?? mapSiteDoc(publishedSnap, false),
@@ -612,14 +854,54 @@ export async function updateMediaItemInAdminSdk(
   actor: VerifiedAdminActor,
   summary: string,
   options?: { propagateUrl?: boolean }
-): Promise<void> {
+): Promise<MediaItem> {
   const propagateUrl = options?.propagateUrl === true;
+  if (propagateUrl && actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to replace media files or propagate URLs.');
+  }
+
+  let savedItem = item;
   await adminDb.runTransaction(async (tx) => {
     const mediaRef = adminDb.collection('mediaLibrary').doc(item.id);
     const existing = await tx.get(mediaRef);
-    const existingUid = existing.exists
-      ? (existing.data()?.uploadedByUid as string | undefined)
-      : undefined;
+    const existingData = existing.exists ? (existing.data() as Record<string, unknown>) : undefined;
+    const existingUid = existingData?.uploadedByUid as string | undefined;
+
+    if (!propagateUrl && !existing.exists) {
+      throw new MediaNotFoundError('Media record not found.');
+    }
+
+    if (!propagateUrl && actor.role === 'editor' && existingData) {
+      const immutableChanged =
+        item.imagekitFileId !== String(existingData.imagekitFileId ?? '') ||
+        item.originalFilename !== String(existingData.originalFilename ?? '') ||
+        item.url !== String(existingData.url ?? '') ||
+        item.thumbnailUrl !== String(existingData.thumbnailUrl ?? '') ||
+        item.fileType !== String(existingData.fileType ?? '') ||
+        item.fileSize !== Number(existingData.fileSize ?? 0) ||
+        item.width !== Number(existingData.width ?? 0) ||
+        item.height !== Number(existingData.height ?? 0) ||
+        item.storageProvider !== String(existingData.storageProvider ?? '') ||
+        item.uploadedAt !== String(existingData.uploadedAt ?? '') ||
+        item.uploadedBy !== String(existingData.uploadedBy ?? '');
+
+      if (immutableChanged) {
+        throw new MediaForbiddenError(
+          'Editors may only update media metadata and cannot alter media URLs or file attributes.'
+        );
+      }
+
+      savedItem = {
+        ...(existingData as unknown as MediaItem),
+        id: item.id,
+        displayName: item.displayName,
+        category: item.category,
+        folder: item.folder,
+        associatedEntityType: item.associatedEntityType,
+        associatedEntityId: item.associatedEntityId,
+        uploadedByUid: existingUid ?? actor.uid,
+      };
+    }
 
     let draftSiteSnap: FirebaseFirestore.DocumentSnapshot | null = null;
     let pubSiteSnap: FirebaseFirestore.DocumentSnapshot | null = null;
@@ -640,7 +922,7 @@ export async function updateMediaItemInAdminSdk(
     tx.set(
       mediaRef,
       stripUndefined({
-        ...item,
+        ...savedItem,
         uploadedByUid: existingUid ?? actor.uid,
       }),
       { merge: true }
@@ -703,6 +985,8 @@ export async function updateMediaItemInAdminSdk(
       })
     );
   });
+
+  return savedItem;
 }
 
 export async function propagateMediaUrlInFirestoreAdminSdk(
@@ -1155,21 +1439,31 @@ export async function updatePaymentTransactionAdminSdk(params: {
 export async function bootstrapSuperAdminAdminSdk(
   actor: VerifiedAdminActor
 ): Promise<{ status: 'created' | 'already_exists'; uid: string; email: string }> {
-  const bootstrapEmail = getBootstrappedAdminEmail();
-  if (!actor.isBootstrapped || actor.email !== bootstrapEmail) {
-    throw new Error('Only the verified primary owner email can run super_admin bootstrap.');
+  const ownerEmail = getBootstrappedAdminEmail();
+  if (!actor.isBootstrapped || !isPrimaryOwnerEmail(actor.email)) {
+    throw new AdminValidationError(
+      'Only the verified primary owner email can run super_admin bootstrap.'
+    );
   }
 
   const outcome = await adminDb.runTransaction(async (tx) => {
     const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
     const existingByOwnerEmail = adminsSnap.docs.find(
-      (d) => String(d.data()?.email ?? '').trim().toLowerCase() === bootstrapEmail
+      (d) => String(d.data()?.email ?? '').trim().toLowerCase() === ownerEmail
     );
     if (existingByOwnerEmail) {
       if (existingByOwnerEmail.id !== actor.uid) {
-        throw new Error(
+        throw new AdminValidationError(
           'Primary owner email is already bound to a different administrator UID.'
         );
+      }
+      const existingData = existingByOwnerEmail.data() as Record<string, unknown>;
+      if (existingData.role !== 'super_admin' || existingData.active !== true) {
+        tx.update(existingByOwnerEmail.ref, {
+          role: 'super_admin',
+          active: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
       }
       return 'already_exists' as const;
     }
@@ -1182,7 +1476,7 @@ export async function bootstrapSuperAdminAdminSdk(
 
     tx.create(ref, {
       uid: actor.uid,
-      email: bootstrapEmail,
+      email: ownerEmail,
       displayName: actor.displayName,
       role: 'super_admin',
       active: true,
@@ -1216,7 +1510,7 @@ export async function upsertAdminAccountAdminSdk(params: {
   actor: VerifiedAdminActor;
 }): Promise<void> {
   const normalizedEmail = params.email.trim().toLowerCase();
-  const bootstrapEmail = getBootstrappedAdminEmail();
+  const ownerEmail = getBootstrappedAdminEmail();
 
   await adminDb.runTransaction(async (tx) => {
     const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
@@ -1240,10 +1534,10 @@ export async function upsertAdminAccountAdminSdk(params: {
       nextActive: params.active,
       action: 'upsert',
       existingAdmins,
-      bootstrappedEmail: bootstrapEmail,
+      bootstrappedEmail: ownerEmail,
     });
     if (!guard.allowed) {
-      throw new Error(guard.reason ?? 'Administrator role change rejected.');
+      throw new AdminValidationError(guard.reason ?? 'Administrator role change rejected.');
     }
 
     const ref = adminDb.collection('admins').doc(params.uid);
@@ -1254,8 +1548,9 @@ export async function upsertAdminAccountAdminSdk(params: {
 
     tx.set(ref, {
       uid: params.uid,
-      // Identity fields (uid, email, addedBy, createdAt) remain immutable after creation
-      email: existingData ? String(existingData.email ?? normalizedEmail).toLowerCase() : normalizedEmail,
+      email: existingData
+        ? String(existingData.email ?? normalizedEmail).toLowerCase()
+        : normalizedEmail,
       displayName: params.displayName.trim().slice(0, 120),
       role: params.role,
       active: params.active,
@@ -1282,7 +1577,7 @@ export async function deleteAdminAccountAdminSdk(
   uid: string,
   actor: VerifiedAdminActor
 ): Promise<void> {
-  const bootstrapEmail = getBootstrappedAdminEmail();
+  const ownerEmail = getBootstrappedAdminEmail();
 
   await adminDb.runTransaction(async (tx) => {
     const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
@@ -1305,10 +1600,10 @@ export async function deleteAdminAccountAdminSdk(
       targetEmail: target?.email ?? '',
       action: 'delete',
       existingAdmins,
-      bootstrappedEmail: bootstrapEmail,
+      bootstrappedEmail: ownerEmail,
     });
     if (!guard.allowed) {
-      throw new Error(guard.reason ?? 'Administrator deletion rejected.');
+      throw new AdminValidationError(guard.reason ?? 'Administrator deletion rejected.');
     }
 
     tx.delete(adminDb.collection('admins').doc(uid));

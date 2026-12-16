@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { CreditCard, Search, ShieldCheck } from 'lucide-react';
 import { updatePaymentTransactionRecord } from '../../lib/adminApi';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
-import { getRazorpayGatewayStatus } from '../../lib/payments/razorpayAdapter';
+import { getActivePaymentGatewayStatus } from '../../lib/payments/paymentGateway';
 import type {
   PaymentReconciliationStatus,
   PaymentTransactionRecord,
@@ -38,7 +38,7 @@ export function PaymentManagementSection({
   onRefreshWorkspace,
 }: PaymentManagementSectionProps) {
   const canManagePayments = actor.role === 'super_admin' || actor.role === 'admin';
-  const gatewayStatus = useMemo(() => getRazorpayGatewayStatus(), []);
+  const gatewayStatus = useMemo(() => getActivePaymentGatewayStatus(), []);
 
   const [reconFilter, setReconFilter] = useState<'all' | PaymentReconciliationStatus>('all');
   const [search, setSearch] = useState('');
@@ -130,8 +130,8 @@ export function PaymentManagementSection({
             Payment Management
           </h1>
           <p className="mt-2 text-sm text-[#999999]">
-            Monitor Razorpay gateway configuration readiness and reconcile recorded payment and
-            refund references. No card or UPI credentials are stored or collected here.
+            Monitor payment gateway integration readiness and reconcile recorded payment and refund
+            references. No card or UPI credentials are stored or collected here.
           </p>
         </div>
         <p className="shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-[#CCCCCC]">
@@ -147,8 +147,10 @@ export function PaymentManagementSection({
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#CCCCCC]" aria-hidden="true" />
             <div>
               <p className="font-mono text-[11px] tracking-[0.14em] text-[#F5F5F5] uppercase">
-                Razorpay Gateway Status:{' '}
-                {gatewayStatus.configured ? 'Configured (Ready)' : 'Merchant Verification Pending'}
+                Payment Gateway Readiness:{' '}
+                {gatewayStatus.configured
+                  ? `${gatewayStatus.providerLabel} (Backend Activation Required)`
+                  : 'Provider Not Selected / Checkout Disabled'}
               </p>
               <p className="mt-1 text-xs leading-relaxed text-[#999999]">
                 {gatewayStatus.message} Refund updates recorded below update Firestore accounting
@@ -233,7 +235,7 @@ export function PaymentManagementSection({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search order ref, Razorpay ID, email..."
+            placeholder="Search order ref, provider ID, email..."
             className="h-10 w-full border border-[#262626] bg-[#0D0D0D] pl-9 pr-3 text-xs text-[#F5F5F5] placeholder:text-[#666666] focus:border-[#F5F5F5] focus:outline-none"
           />
         </div>

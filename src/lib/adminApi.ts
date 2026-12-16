@@ -31,7 +31,7 @@ import {
   updateTicketOrderClient,
   type ClientAdminActor,
 } from './firestoreClient';
-import { resolveApiUrl } from './apiUrl';
+import { ApiConfigurationError, resolveApiUrl } from './apiUrl';
 import type { FilteredMigrationPlan } from './migrationFilter';
 
 class BackendIamRequiredError extends Error {
@@ -43,6 +43,56 @@ class BackendIamRequiredError extends Error {
 
 function canUsePreviewClientFallback(clientFallbackAllowed?: boolean): boolean {
   return Boolean(import.meta.env.DEV && clientFallbackAllowed === true);
+}
+
+const TRANSIENT_HTTP_STATUSES = new Set([502, 504]);
+const COLD_START_BACKOFF_MS = [350, 900] as const;
+
+export function formatAdminNetworkError(url: string, error: unknown): Error {
+  if (error instanceof ApiConfigurationError) {
+    return error;
+  }
+  const host = (() => {
+    try {
+      return url.startsWith('http') ? new URL(url).origin : 'same-origin API';
+    } catch {
+      return 'configured backend API';
+    }
+  })();
+
+  if (error instanceof TypeError) {
+    return new Error(
+      `Unable to reach CHENAB Admin API (${host}). If the Render backend is waking from a cold start, wait a few seconds and click Refresh; otherwise confirm CORS origin allowlisting and VITE_API_BASE_URL.`
+    );
+  }
+  return error instanceof Error ? error : new Error(`Unable to reach CHENAB Admin API (${host}).`);
+}
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  options: { retryOnTransient?: boolean } = {}
+): Promise<Response> {
+  const maxRetries = options.retryOnTransient ? COLD_START_BACKOFF_MS.length : 0;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const response = await fetch(url, init);
+      if (attempt < maxRetries && TRANSIENT_HTTP_STATUSES.has(response.status)) {
+        await new Promise((resolve) => setTimeout(resolve, COLD_START_BACKOFF_MS[attempt]));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      if (attempt < maxRetries && error instanceof TypeError) {
+        await new Promise((resolve) => setTimeout(resolve, COLD_START_BACKOFF_MS[attempt]));
+        continue;
+      }
+      throw formatAdminNetworkError(url, error);
+    }
+  }
+
+  throw formatAdminNetworkError(url, new Error('Backend API request exhausted retries.'));
 }
 
 async function parseResponse<T>(response: Response): Promise<T> {
@@ -59,6 +109,11 @@ async function parseResponse<T>(response: Response): Promise<T> {
     ) {
       throw new BackendIamRequiredError(data.error || 'Preview Admin SDK IAM unavailable');
     }
+    if (response.status === 503 && !data.error) {
+      throw new Error(
+        'CHENAB Admin backend is temporarily unavailable or waking up from a cold start. Please retry in a few seconds.'
+      );
+    }
     throw new Error(data.error || `Request failed (${response.status})`);
   }
   return data;
@@ -69,10 +124,15 @@ function authHeaders(token: string | null): HeadersInit {
 }
 
 export async function fetchAdminBackendStatus(token: string | null): Promise<AdminAuthStatus> {
-  const response = await fetch(resolveApiUrl('/api/admin/auth/status'), {
-    headers: authHeaders(token),
-    cache: 'no-store',
-  });
+  const url = resolveApiUrl('/api/admin/auth/status');
+  const response = await fetchWithTransientRetry(
+    url,
+    {
+      headers: authHeaders(token),
+      cache: 'no-store',
+    },
+    { retryOnTransient: true }
+  );
   return parseResponse<AdminAuthStatus>(response);
 }
 
@@ -88,10 +148,15 @@ export async function fetchAdminWorkspace(token: string): Promise<{
   via: 'admin-sdk' | 'client-sdk';
 }> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/workspace'), {
-      headers: authHeaders(token),
-      cache: 'no-store',
-    });
+    const url = resolveApiUrl('/api/admin/workspace');
+    const response = await fetchWithTransientRetry(
+      url,
+      {
+        headers: authHeaders(token),
+        cache: 'no-store',
+      },
+      { retryOnTransient: true }
+    );
     return await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
@@ -130,7 +195,7 @@ export async function uploadMediaFiles(
     formData.append('displayNames', JSON.stringify(params.displayNames));
   }
 
-  const response = await fetch(resolveApiUrl('/api/admin/media/upload'), {
+  const response = await fetchWithTransientRetry(resolveApiUrl('/api/admin/media/upload'), {
     method: 'POST',
     headers: authHeaders(token),
     body: formData,
@@ -167,7 +232,7 @@ export async function replaceMediaFile(
   formData.append('associatedEntityId', target.associatedEntityId);
   formData.append('displayName', displayName || target.displayName);
 
-  const response = await fetch(
+  const response = await fetchWithTransientRetry(
     resolveApiUrl(`/api/admin/media/${encodeURIComponent(target.id)}/replace`),
     {
       method: 'POST',
@@ -317,18 +382,26 @@ export async function fetchMigrationDryRun(
   actor: ClientAdminActor
 ): Promise<MigrationDryRunReport> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/migrate/dry-run'), {
-      headers: authHeaders(token),
-      cache: 'no-store',
-    });
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/migrate/dry-run'),
+      {
+        headers: authHeaders(token),
+        cache: 'no-store',
+      },
+      { retryOnTransient: true }
+    );
     const payload = await parseResponse<{ report: MigrationDryRunReport }>(response);
     return payload.report;
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
-      const snapResponse = await fetch(resolveApiUrl('/api/admin/migration/snapshot'), {
-        headers: authHeaders(token),
-        cache: 'no-store',
-      });
+      const snapResponse = await fetchWithTransientRetry(
+        resolveApiUrl('/api/admin/migration/snapshot'),
+        {
+          headers: authHeaders(token),
+          cache: 'no-store',
+        },
+        { retryOnTransient: true }
+      );
       const snapshot = await parseResponse<{
         plan: FilteredMigrationPlan;
         sourceFound: { localCmsFile: boolean; localMediaFile: boolean };

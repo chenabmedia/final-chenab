@@ -17,7 +17,7 @@ export const ROUTE_METADATA: Record<string, RouteSeoMeta> = {
   '/music': {
     path: '/music',
     title: 'Music — CHENAB Media',
-    description: 'Singles, EPs, and albums released by CHENAB Media.',
+    description: 'Explore singles, EPs, and full-length albums released by CHENAB Media across independent music genres.',
   },
   '/artists': {
     path: '/artists',

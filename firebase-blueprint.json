@@ -214,7 +214,7 @@
         "id": { "type": "string", "maxLength": 128 },
         "orderId": { "type": "string", "maxLength": 128 },
         "orderReferenceId": { "type": "string", "maxLength": 64 },
-        "provider": { "type": "string", "enum": ["razorpay"] },
+        "provider": { "type": "string", "maxLength": 64 },
         "providerOrderId": { "type": "string", "maxLength": 128 },
         "providerPaymentId": { "type": "string", "maxLength": 128 },
         "amountInr": { "type": "number" },

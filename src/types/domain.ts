@@ -131,7 +131,7 @@ export interface TicketOrderSummary {
 /**
  * Future Expansion Domain Contracts
  * Prepared for upcoming artist dashboards, admin operations,
- * contracts, royalty statements, QR ticket validation, and Razorpay checkout.
+ * contracts, royalty statements, QR ticket validation, and provider-independent online checkout.
  */
 export interface FutureArtistAccount {
   accountId: string;

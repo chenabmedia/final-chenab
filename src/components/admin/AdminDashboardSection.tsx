@@ -214,47 +214,48 @@ export function AdminDashboardSection({
         })}
       </div>
 
-      {/* Recent Audit Activity */}
-      <div className="border border-[#222222] bg-[#0D0D0D]">
-        <div className="flex items-center justify-between border-b border-[#1E1E1E] px-5 py-4">
-          <h2 className="font-display text-lg font-medium text-[#F5F5F5]">Recent Audit Activity</h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('security')}
-            className="font-mono text-[11px] tracking-[0.12em] text-[#AAAAAA] uppercase hover:text-[#F5F5F5]"
-          >
-            View All Logs →
-          </button>
-        </div>
+      {actor.role === 'super_admin' || actor.role === 'admin' ? (
+        <div className="border border-[#222222] bg-[#0D0D0D]">
+          <div className="flex items-center justify-between border-b border-[#1E1E1E] px-5 py-4">
+            <h2 className="font-display text-lg font-medium text-[#F5F5F5]">Recent Audit Activity</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('security')}
+              className="font-mono text-[11px] tracking-[0.12em] text-[#AAAAAA] uppercase hover:text-[#F5F5F5]"
+            >
+              View All Logs →
+            </button>
+          </div>
 
-        {auditLogs.length === 0 ? (
-          <div className="p-8 text-xs text-[#888888]">No audit entries recorded yet.</div>
-        ) : (
-          <ul className="divide-y divide-[#1A1A1A]">
-            {auditLogs.slice(0, 6).map((entry) => (
-              <li
-                key={entry.id}
-                className="flex flex-col gap-1 px-5 py-3.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-              >
-                <div className="min-w-0">
-                  <span className="font-mono text-[11px] text-[#F5F5F5]">{entry.action}</span>
-                  <span className="mx-2 text-[#444444]">·</span>
-                  <span className="text-[#CCCCCC]">{entry.summary}</span>
-                </div>
-                <div className="shrink-0 font-mono text-[10px] text-[#777777]">
-                  {entry.actorEmail} ·{' '}
-                  {entry.createdAt
-                    ? new Date(entry.createdAt).toLocaleDateString('en-IN', {
-                        month: 'short',
-                        day: 'numeric',
-                      })
-                    : '—'}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+          {auditLogs.length === 0 ? (
+            <div className="p-8 text-xs text-[#888888]">No audit entries recorded yet.</div>
+          ) : (
+            <ul className="divide-y divide-[#1A1A1A]">
+              {auditLogs.slice(0, 6).map((entry) => (
+                <li
+                  key={entry.id}
+                  className="flex flex-col gap-1 px-5 py-3.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono text-[11px] text-[#F5F5F5]">{entry.action}</span>
+                    <span className="mx-2 text-[#444444]">·</span>
+                    <span className="text-[#CCCCCC]">{entry.summary}</span>
+                  </div>
+                  <div className="shrink-0 font-mono text-[10px] text-[#777777]">
+                    {entry.actorEmail} ·{' '}
+                    {entry.createdAt
+                      ? new Date(entry.createdAt).toLocaleDateString('en-IN', {
+                          month: 'short',
+                          day: 'numeric',
+                        })
+                      : '—'}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }

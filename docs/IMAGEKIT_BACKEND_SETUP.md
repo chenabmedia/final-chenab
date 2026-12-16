@@ -49,6 +49,8 @@ Because the Firebase Hosting frontend and Express API live on separate origins, 
   - `https://chenabmedia.in`
   - `https://www.chenabmedia.in`
   - `https://admin.chenabmedia.in`
+  - `https://chenab-media-production.web.app`
+  - `https://chenab-media-production.firebaseapp.com`
 - **Optional additional origins:** Comma-separated exact `https://` origins in `CORS_ALLOWED_ORIGINS` (wildcards `*`, paths, queries, and credentials are rejected).
 - **Development origins:** `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:5173`, `http://127.0.0.1:5173` are allowed only when `NODE_ENV !== 'production'` and `STRICT_ADMIN_SDK !== 'true'`.
 - **Rejection policy:** Any disallowed `Origin` header receives HTTP `403` JSON (`Origin not allowed by CORS policy.`) with **no** `Access-Control-Allow-Origin` header and `Vary: Origin`. Wildcard `*` is never emitted.
@@ -56,38 +58,40 @@ Because the Firebase Hosting frontend and Express API live on separate origins, 
 
 ---
 
-## 4. Super Admin Bootstrap & Anti-Lockout Protections
+## 4. Sole Super Admin Ownership & Anti-Lockout Protections
 
 - **No public registration:** There is no public signup or claim endpoint.
-- **Primary Owner Bootstrap:** Only the verified Google account matching `BOOTSTRAP_ADMIN_EMAIL` (default `shahtohid722@gmail.com`, with `email_verified === true`) can call `POST /api/admin/bootstrap-super-admin` (or click **Bootstrap Super Admin Doc** under **Admins & Roles**) to create `admins/{uid}` (`role: "super_admin"`, `active: true`).
-- **Anti-Lockout Enforcement (3 Layers):** `firestore.rules`, `src/server/firebaseAdmin.ts`, and `src/lib/adminRbac.ts` all reject:
-  1. Non-`super_admin` attempts to modify or assign any role.
-  2. Self-demotion, self-suspension, or self-deletion by any `super_admin`.
-  3. Demotion, suspension, or deletion of the bootstrapped primary owner (`shahtohid722@gmail.com`).
-  4. Demotion, suspension, or deletion of the last active `super_admin`.
+- **Sole Permitted `super_admin` (`shahtohid722@gmail.com`):** Only the verified Google account `shahtohid722@gmail.com` (with `email_verified === true`) may hold or receive the `super_admin` role. `BOOTSTRAP_ADMIN_EMAIL` overrides for non-owner addresses are ignored server-side, any unexpected non-owner `super_admin` Firestore records are distrusted (`403 SUPER_ADMIN_OWNERSHIP_REQUIRED`), and only the primary owner can bootstrap via `POST /api/admin/bootstrap-super-admin` or manage admin accounts/roles (`POST /api/admin/admins`, `DELETE /api/admin/admins/:uid`).
+- **Least-Privilege Editor & Admin Enforcement (3 Layers):** `firestore.rules`, `src/server/firebaseAdmin.ts`, and `src/lib/adminRbac.ts` all enforce:
+  1. Non-owner accounts can receive only `admin` or `editor` roles — never `super_admin`.
+  2. No account can demote, suspend, replace, or delete `shahtohid722@gmail.com`.
+  3. `editor` accounts cannot publish live CMS changes, manage admins, replace media URLs/binaries, delete assets, or read `auditLogs`.
 
 ---
 
-## 5. Standalone Express Backend Environment Variables & Credentials
+## 5. Standalone Express Backend Environment Variables & Credentials (Render)
 
 Configure these strictly in your external backend host's secret environment (never `VITE_` prefixed, never committed to Git):
 
 ```bash
 NODE_ENV="production"
 STRICT_ADMIN_SDK="true"
+FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account","project_id":"chenab-media-production",...}'
 BOOTSTRAP_ADMIN_EMAIL="shahtohid722@gmail.com"
 IMAGEKIT_PUBLIC_KEY="public_..."
 IMAGEKIT_PRIVATE_KEY="private_..."
 IMAGEKIT_URL_ENDPOINT="https://ik.imagekit.io/<your_imagekit_id>"
-# Optional: comma-separated extra HTTPS frontend origins (e.g., https://chenab-media-production.web.app)
-CORS_ALLOWED_ORIGINS="https://chenab-media-production.web.app,https://chenab-media-production.firebaseapp.com"
+# Optional: extra exact HTTPS origins beyond built-in production defaults
+CORS_ALLOWED_ORIGINS=""
 ```
 
+- **Firebase Admin SDK credentials on Render:**
+  - Set `FIREBASE_SERVICE_ACCOUNT_JSON` (minified JSON string of a service account key scoped exclusively to `chenab-media-production`) OR mount a Secret File at `/etc/secrets/firebase-service-account.json` with `GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/firebase-service-account.json`.
+  - On startup, `src/server/firebaseAdmin.ts` validates the JSON structure, normalizes escaped newlines in `private_key`, verifies `project_id === "chenab-media-production"`, never logs secrets, and exposes safe credential readiness booleans on `GET /api/admin/auth/status`.
+  - If credentials or IAM permissions are missing on Render, protected `/api/admin/*` routes fail closed with HTTP `503` (`ADMIN_SDK_CREDENTIALS_INVALID` or `ADMIN_SDK_AUTH_UNAVAILABLE`) instead of misreporting valid Google sign-ins as `401` or `403`.
 - **Firebase Auth ID-token revocation checking:**
   - When `NODE_ENV=production` or `STRICT_ADMIN_SDK=true`, `verifyIdToken(token, true)` is enforced unconditionally on every protected `/api/admin/*` call (even if `FIREBASE_CHECK_REVOKED="false"` is set). Revoked sessions are rejected immediately with HTTP `401`.
-  - Outside production (`NODE_ENV !== 'production'` and `STRICT_ADMIN_SDK !== 'true'`), revocation checking also defaults to enabled and may only be disabled explicitly for local emulator/offline debugging via `FIREBASE_CHECK_REVOKED="false"`.
-  - **IAM requirement & runtime trade-off:** Checking token revocation queries Firebase Auth token metadata per protected request. Ensure the backend runtime service account holds **Firebase Authentication Viewer (`roles/firebaseauth.viewer`)** alongside **Cloud Datastore User (`roles/datastore.user`)** on `chenab-media-production`, and account for the extra Firebase Auth lookup (~10–40 ms) on admin endpoints.
-- **Firebase Admin SDK credentials on non-GCP hosts (e.g., Render):** Provide `GOOGLE_APPLICATION_CREDENTIALS` pointing to a secure mounted credential file or `FIREBASE_SERVICE_ACCOUNT_JSON` (injected exclusively via host secrets, never committed) scoped to `chenab-media-production`.
+  - **IAM requirement:** Ensure the backend service account holds **Cloud Datastore User (`roles/datastore.user`)** and **Firebase Authentication Viewer (`roles/firebaseauth.viewer`)** on `chenab-media-production`.
 - **Production fail-closed rules:** When `NODE_ENV=production` or `STRICT_ADMIN_SDK=true`:
   - Client-side admin Firestore fallback is disabled (`clientFallbackAllowed: false`).
   - Missing or invalid ImageKit credentials reject uploads with HTTP `503` (`IMAGEKIT_NOT_CONFIGURED`) before buffering binaries; local `.media-uploads/` preview storage is disabled.
@@ -111,13 +115,19 @@ docker build \
 
 ---
 
-## 7. Authorized Domains (Firebase Authentication)
+## 7. Firebase Google Authentication & Authorized Domains Checklist
 
-In Firebase Console (`chenab-media-production` -> **Authentication -> Settings -> Authorized domains**), ensure these domains are present:
+In Firebase Console (`chenab-media-production` -> **Authentication -> Settings -> Authorized domains**), ensure these exact domains are present:
 - `chenabmedia.in`
 - `www.chenabmedia.in`
 - `admin.chenabmedia.in`
-- `chenab-media-production.web.app` / `chenab-media-production.firebaseapp.com` (if previewed on default Hosting domains)
+- `chenab-media-production.web.app`
+- `chenab-media-production.firebaseapp.com`
+
+Also verify in **Google Cloud Console -> APIs & Services -> Credentials**:
+1. The Browser OAuth 2.0 Web Client includes `https://chenabmedia.in`, `https://www.chenabmedia.in`, `https://admin.chenabmedia.in`, `https://chenab-media-production.web.app`, and `https://chenab-media-production.firebaseapp.com` under **Authorized JavaScript origins**, and `https://chenab-media-production.firebaseapp.com/__/auth/handler` under **Authorized redirect URIs**.
+2. The `VITE_FIREBASE_API_KEY` HTTP referrer restriction allows `https://chenabmedia.in/*`, `https://www.chenabmedia.in/*`, `https://admin.chenabmedia.in/*`, and `https://chenab-media-production.web.app/*` (and `chenab.onrender.com` if Render serves `/admin`).
+3. If `auth/invalid-continue-uri` or `auth/unauthorized-domain` ever occurs during Google sign-in, confirm the origin matches an authorized domain and the client browser supports popup auth (third-party popup blockers or strict WebViews fall back cleanly with clear diagnostics).
 
 ---
 

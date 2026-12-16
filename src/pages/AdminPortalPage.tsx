@@ -717,7 +717,7 @@ export function AdminPortalPage() {
               onNavigate={(tab) => {
                 setActiveTab(tab);
                 if (tab === 'security') {
-                  setSecuritySubTab('audit');
+                  setSecuritySubTab(canPublish ? 'audit' : 'admins');
                 }
               }}
             />
@@ -798,12 +798,16 @@ export function AdminPortalPage() {
                 aria-label="Admin and Security sections"
                 className="flex flex-wrap gap-1.5 border-b border-[#222222] pb-4"
               >
-                {(
-                  [
-                    { id: 'admins', label: 'Admins & Roles' },
-                    { id: 'audit', label: `Audit Logs (${auditLogs.length})` },
-                    { id: 'system', label: 'Firebase, ImageKit & Migration' },
-                  ] as const
+                {(canPublish
+                  ? ([
+                      { id: 'admins', label: 'Admins & Roles' },
+                      { id: 'audit', label: `Audit Logs (${auditLogs.length})` },
+                      { id: 'system', label: 'Firebase, ImageKit & Migration' },
+                    ] as const)
+                  : ([
+                      { id: 'admins', label: 'Admins & Roles' },
+                      { id: 'system', label: 'Firebase, ImageKit & Migration' },
+                    ] as const)
                 ).map((item) => {
                   const active = securitySubTab === item.id;
                   return (
@@ -825,7 +829,7 @@ export function AdminPortalPage() {
                 })}
               </div>
 
-              {securitySubTab === 'admins' || securitySubTab === 'audit' ? (
+              {securitySubTab === 'admins' || (securitySubTab === 'audit' && canPublish) ? (
                 <AdminGovernanceSection
                   tab={securitySubTab}
                   getToken={getIdToken}
@@ -835,6 +839,10 @@ export function AdminPortalPage() {
                   auditLogs={auditLogs}
                   onRefreshWorkspace={loadWorkspace}
                 />
+              ) : securitySubTab === 'audit' ? (
+                <div className="border border-[#242424] bg-[#0D0D0D] p-6 text-xs text-[#999999]">
+                  Audit logs are restricted to Admin and Super Admin accounts.
+                </div>
               ) : (
                 <div className="space-y-8">
                   <div className="border-b border-[#222222] pb-6">
