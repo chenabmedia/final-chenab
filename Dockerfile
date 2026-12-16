@@ -4,7 +4,7 @@ FROM node:22-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm ci --include=optional --no-audit --no-fund
 
 COPY tsconfig.json vite.config.ts index.html firebase-applet-config.json server.ts ./
 COPY public ./public
