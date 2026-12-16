@@ -4,7 +4,7 @@ FROM node:22-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --legacy-peer-deps --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 
 COPY tsconfig.json vite.config.ts index.html firebase-applet-config.json server.ts ./
 COPY public ./public
@@ -29,7 +29,7 @@ ENV NODE_ENV=production \
     STRICT_ADMIN_SDK=true
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && \
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && \
     npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
