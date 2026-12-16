@@ -19,8 +19,9 @@ export interface ReleaseItem {
   coverImage?: string;
   artworkPlate?: 'plate-01' | 'plate-02' | 'plate-03' | 'plate-04';
   notes: string;
+  credits?: string;
   tracks: ReleaseTrack[];
-  isSamplePlaceholder: true;
+  isSamplePlaceholder?: boolean;
 }
 
 export interface ArtistProfile {
@@ -37,10 +38,10 @@ export interface ArtistProfile {
     spotify?: string;
     youtube?: string;
   };
-  isSamplePlaceholder: true;
+  isSamplePlaceholder?: boolean;
 }
 
-export type EventStatus = 'Announced' | 'Tickets Pending' | 'Archive';
+export type EventStatus = 'Announced' | 'Tickets Pending' | 'Tickets Live' | 'Archive';
 
 export interface EventItem {
   id: string;
@@ -55,7 +56,7 @@ export interface EventItem {
   description: string;
   ticketPath: string;
   lineupNote: string;
-  isSamplePlaceholder: true;
+  isSamplePlaceholder?: boolean;
 }
 
 export interface TicketCategory {
@@ -79,7 +80,7 @@ export interface TicketedEvent {
   posterImage: string;
   bookingNotes: string[];
   categories: TicketCategory[];
-  isSamplePlaceholder: true;
+  isSamplePlaceholder?: boolean;
 }
 
 export interface DemoSubmissionInput {

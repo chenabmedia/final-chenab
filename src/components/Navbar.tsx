@@ -21,8 +21,8 @@ export function Navbar() {
   }, [mobileOpen]);
 
   return (
-    <header className="sticky top-0 z-50 border-b border-[#222222] bg-[#0A0A0A]/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-16 max-w-[1360px] items-center justify-between gap-8 px-6 lg:px-10">
+    <header className="sticky top-0 z-50 border-b border-[#222222] bg-[#0A0A0A]">
+      <div className="mx-auto flex h-16 max-w-[1360px] items-center justify-between gap-6 px-6 lg:px-10">
         {/* Zone 1: Wordmark */}
         <Link
           href="/"

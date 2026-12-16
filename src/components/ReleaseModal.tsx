@@ -21,8 +21,6 @@ export function ReleaseModal({ release, onClose }: ReleaseModalProps) {
 
   if (!release) return null;
 
-  const hasPhotoCover = Boolean(release.coverImage);
-
   return (
     <div
       role="dialog"
@@ -65,7 +63,6 @@ export function ReleaseModal({ release, onClose }: ReleaseModalProps) {
               plateVariant={release.artworkPlate}
               plateLabel={release.catalogNumber}
               plateSublabel={release.releaseType}
-              bleedCrop={hasPhotoCover}
             />
           </div>
 
@@ -74,15 +71,21 @@ export function ReleaseModal({ release, onClose }: ReleaseModalProps) {
               <p className="text-xs font-mono text-[#999999]">
                 Artist: <span className="text-[#F5F5F5]">{release.artistName}</span>
               </p>
-              <p className="mt-4 text-sm leading-relaxed text-[#CCCCCC]">{release.notes}</p>
-              <p className="mt-3 text-xs text-[#888888]">
-                Sample catalogue placeholder — official masters and streaming links will publish
-                here once announced.
-              </p>
+              {release.notes ? (
+                <p className="mt-4 text-sm leading-relaxed text-[#CCCCCC]">{release.notes}</p>
+              ) : null}
+              {release.credits ? (
+                <div className="mt-4 border-l-2 border-[#2A2A2A] pl-3">
+                  <p className="font-mono text-[10px] tracking-[0.14em] text-[#888888] uppercase">
+                    Credits
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-[#AAAAAA]">{release.credits}</p>
+                </div>
+              ) : null}
 
               <div className="mt-6 border-t border-[#222222] pt-4">
                 <h3 className="font-mono text-[11px] tracking-[0.16em] text-[#999999] uppercase">
-                  Tracklist Structure
+                  Tracklist
                 </h3>
                 <ol className="mt-3 divide-y divide-[#1A1A1A]">
                   {release.tracks.map((track) => (

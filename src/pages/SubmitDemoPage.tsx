@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
+import { submitDemoToFirestore } from '../lib/firestoreClient';
 import { Link } from '../lib/router';
 import {
   createReferenceCode,
@@ -24,6 +25,8 @@ export function SubmitDemoPage() {
   const [form, setForm] = useState<DemoSubmissionInput>(INITIAL_FORM);
   const [errors, setErrors] = useState<ValidationErrors<DemoSubmissionInput>>({});
   const [submissions, setSubmissions] = useState<DemoSubmissionRecord[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const latestSubmission = submissions[0] ?? null;
 
@@ -40,8 +43,9 @@ export function SubmitDemoPage() {
     });
   };
 
-  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    setSubmitError(null);
     const validationErrors = validateDemoSubmission(form);
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
@@ -65,46 +69,55 @@ export function SubmitDemoPage() {
       }),
     };
 
-    setSubmissions((prev) => [record, ...prev]);
-    setForm(INITIAL_FORM);
-    setErrors({});
+    setSubmitting(true);
+    try {
+      await submitDemoToFirestore(record);
+      setSubmissions((prev) => [record, ...prev]);
+      setForm(INITIAL_FORM);
+      setErrors({});
+    } catch {
+      setSubmitError(
+        'Could not save your demo submission right now. Please try again or email support@chenabmedia.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
     <>
       <PageHeader
         kicker="Submissions"
-        title="HAVE SOMETHING WORTH HEARING?"
-        description="We are always open to discovering independent artists and new music. Share private streaming links to unreleased or finished work below."
-        meta="Streaming links only · No file attachments · Original rights required"
+        title="Submit a Demo"
+        description="Share unreleased or finished music via private streaming links for A&R review."
+        meta="Streaming links only · Original rights required"
       />
 
-      <section className="mx-auto max-w-[1360px] px-6 py-16 lg:px-10 lg:py-24">
-        <div className="grid grid-cols-1 gap-14 lg:grid-cols-12">
+      <section className="mx-auto max-w-[1360px] px-6 py-14 lg:px-10 lg:py-20">
+        <div className="grid grid-cols-1 gap-12 lg:grid-cols-12">
           {/* Guidelines Sidebar */}
           <div className="lg:col-span-4">
-            <h2 className="font-mono text-xs tracking-[0.18em] text-[#999999] uppercase">
-              Submission Guidelines
+            <h2 className="font-mono text-xs tracking-[0.18em] text-[#888888] uppercase">
+              Guidelines
             </h2>
-            <ul className="mt-6 space-y-6 border-t border-[#222222] pt-6 text-sm leading-relaxed text-[#AAAAAA]">
+            <ul className="mt-5 space-y-6 border-t border-[#222222] pt-5 text-sm leading-relaxed text-[#AAAAAA]">
               <li>
                 <p className="font-medium text-[#F5F5F5]">01. Private Streaming Links</p>
                 <p className="mt-1.5 text-[#999999]">
-                  Send streamable links (private SoundCloud, Google Drive, Dropbox, YouTube
-                  unlisted, or Spotify). Avoid expiring transfer links.
+                  Submit private links on SoundCloud, Google Drive, Dropbox, unlisted YouTube, or
+                  Spotify. Avoid expiring links.
                 </p>
               </li>
               <li>
-                <p className="font-medium text-[#F5F5F5]">02. Focus on Your Strongest Work</p>
+                <p className="font-medium text-[#F5F5F5]">02. Selected Tracks</p>
                 <p className="mt-1.5 text-[#999999]">
-                  One to three cohesive tracks tell us far more than an unedited folder of rough
-                  ideas.
+                  Send one to three focused tracks rather than large folders of rough drafts.
                 </p>
               </li>
               <li>
-                <p className="font-medium text-[#F5F5F5]">03. Rights &amp; Authorship</p>
+                <p className="font-medium text-[#F5F5F5]">03. Rights &amp; Ownership</p>
                 <p className="mt-1.5 text-[#999999]">
-                  Only submit material that you wrote, produced, or have clearance to share. Read our{' '}
+                  Submit only music you own or have clearance to share under our{' '}
                   <Link
                     href="/terms"
                     className="text-[#F5F5F5] underline decoration-[#444444] underline-offset-4 hover:decoration-[#F5F5F5]"
@@ -162,10 +175,25 @@ export function SubmitDemoPage() {
                   · Submitted by {latestSubmission.artistName} ({latestSubmission.email})
                 </p>
                 <p className="mt-3 text-xs leading-relaxed text-[#888888]">
-                  Your submission details have been logged for this session. Keep your reference
-                  number if you follow up via demos@chenabmedia.in.
+                  Saved for A&amp;R review. Keep your reference ID if you follow up at{' '}
+                  <a
+                    href="mailto:support@chenabmedia"
+                    className="text-[#CCCCCC] underline decoration-[#444444] underline-offset-4 hover:text-[#F5F5F5]"
+                  >
+                    support@chenabmedia
+                  </a>
+                  .
                 </p>
               </div>
+            ) : null}
+
+            {submitError ? (
+              <p
+                role="alert"
+                className="mb-8 border border-[#3A3A3A] bg-[#141414] px-5 py-4 text-xs text-[#F5F5F5]"
+              >
+                {submitError}
+              </p>
             ) : null}
 
             <form
@@ -383,9 +411,10 @@ export function SubmitDemoPage() {
               <div className="mt-8 border-t border-[#222222] pt-6">
                 <button
                   type="submit"
-                  className="inline-flex min-h-[48px] items-center justify-center bg-[#F5F5F5] px-8 py-3 text-xs font-semibold tracking-[0.16em] text-[#0A0A0A] uppercase whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
+                  disabled={submitting}
+                  className="inline-flex min-h-[48px] items-center justify-center bg-[#F5F5F5] px-8 py-3 text-xs font-semibold tracking-[0.16em] text-[#0A0A0A] uppercase whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
-                  Submit Your Demo
+                  {submitting ? 'Submitting Demo...' : 'Submit Your Demo'}
                 </button>
               </div>
             </form>

@@ -1,0 +1,1592 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
+import { FieldValue, getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
+import type {
+  AdminAccount,
+  AdminRole,
+  AuditLogEntry,
+  CmsArtist,
+  CmsEvent,
+  CmsRelease,
+  CmsState,
+  DemoReviewStatus,
+  DemoSubmissionEntry,
+  MediaItem,
+  MigrationCounts,
+  MigrationDryRunReport,
+  MigrationSummary,
+  PaymentReconciliationStatus,
+  PaymentTransactionRecord,
+  PaymentTransactionStatus,
+  PublishStatus,
+  TicketOrderRecord,
+  TicketOrderStatus,
+} from '../types/media';
+import {
+  BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
+  validateAdminAccountMutation,
+} from '../lib/adminRbac';
+import type { FilteredMigrationPlan } from '../lib/migrationFilter';
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  firestoreDatabaseId?: string;
+}
+
+export interface VerifiedAdminActor {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: AdminRole;
+  isBootstrapped: boolean;
+}
+
+const DEFAULT_BOOTSTRAP_ADMIN_EMAIL = BOOTSTRAPPED_SUPER_ADMIN_EMAIL;
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig {
+  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  if (!fs.existsSync(configPath)) {
+    throw new Error('Missing firebase-applet-config.json in workspace root.');
+  }
+  const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseAppletConfig;
+  if (!parsed.projectId || parsed.projectId === 'remixed-project-id') {
+    throw new Error('Firebase project is not provisioned in firebase-applet-config.json.');
+  }
+  return parsed;
+}
+
+const FIREBASE_CONFIG = loadFirebaseAppletConfig();
+
+function getOrInitAdminApp(): App {
+  if (getApps().length > 0) {
+    return getApp();
+  }
+  // Uses Application Default Credentials (ADC) — never commits or expects service account key JSON files.
+  return initializeApp({
+    projectId: FIREBASE_CONFIG.projectId,
+  });
+}
+
+const adminApp = getOrInitAdminApp();
+export const adminAuth = getAuth(adminApp);
+export const adminDb: Firestore =
+  FIREBASE_CONFIG.firestoreDatabaseId && FIREBASE_CONFIG.firestoreDatabaseId !== '(default)'
+    ? getFirestore(adminApp, FIREBASE_CONFIG.firestoreDatabaseId)
+    : getFirestore(adminApp);
+
+export const SERVER_FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
+export const SERVER_FIRESTORE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+
+export function getBootstrappedAdminEmail(): string {
+  return (process.env.BOOTSTRAP_ADMIN_EMAIL ?? DEFAULT_BOOTSTRAP_ADMIN_EMAIL).trim().toLowerCase();
+}
+
+export function isPermissionDeniedError(error: unknown): boolean {
+  if (!error) return false;
+  const err = error as { code?: number | string; message?: string };
+  if (err.code === 7 || err.code === 'permission-denied' || err.code === 'PERMISSION_DENIED') {
+    return true;
+  }
+  const msg = String(err.message ?? '').toLowerCase();
+  return (
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('could not refresh access token') ||
+    msg.includes('unauthenticated')
+  );
+}
+
+function serializeTimestamp(value: unknown): string {
+  if (!value) return '';
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (typeof value === 'object' && value !== null && 'toDate' in value) {
+    const fn = (value as { toDate?: () => Date }).toDate;
+    if (typeof fn === 'function') return fn().toISOString();
+  }
+  if (typeof value === 'string') return value;
+  return '';
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val !== undefined) {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+/**
+ * Checks whether the server-side Firebase Admin SDK runtime identity currently
+ * has IAM access to Firestore on the configured Firebase project.
+ */
+export async function checkAdminSdkFirestoreAccess(): Promise<{
+  ready: boolean;
+  error?: string;
+}> {
+  try {
+    await adminDb.collection('sitePages').doc('published').get();
+    return { ready: true };
+  } catch (error) {
+    return {
+      ready: false,
+      error: error instanceof Error ? error.message : 'Admin SDK Firestore access unavailable.',
+    };
+  }
+}
+
+/**
+ * Enables Firebase ID token revocation checks by default in production.
+ * Outside production, checking remains enabled unless FIREBASE_CHECK_REVOKED === 'false'.
+ */
+export function shouldCheckRevokedTokens(env: NodeJS.ProcessEnv = process.env): boolean {
+  const isProd = env.NODE_ENV === 'production' || env.STRICT_ADMIN_SDK === 'true';
+  if (isProd) {
+    return true;
+  }
+  return env.FIREBASE_CHECK_REVOKED !== 'false';
+}
+
+/**
+ * Verifies a Firebase Auth ID token (needs no IAM) and resolves the caller's
+ * CHENAB Media RBAC role from Firestore admins/{uid} or the bootstrapped super-admin.
+ */
+export async function verifyFirebaseAdminToken(
+  bearerToken: string | undefined,
+  options?: {
+    authClient?: Pick<Auth, 'verifyIdToken'>;
+    env?: NodeJS.ProcessEnv;
+  }
+): Promise<
+  | { ok: true; actor: VerifiedAdminActor; decoded: DecodedIdToken }
+  | { ok: false; status: 401 | 403; error: string }
+> {
+  if (!bearerToken) {
+    return { ok: false, status: 401, error: 'Administrator sign-in required.' };
+  }
+
+  let decoded: DecodedIdToken;
+  try {
+    const checkRevoked = shouldCheckRevokedTokens(options?.env ?? process.env);
+    const verifier = options?.authClient ?? adminAuth;
+    decoded = await verifier.verifyIdToken(bearerToken, checkRevoked);
+  } catch {
+    return { ok: false, status: 401, error: 'Invalid or expired Firebase authentication token.' };
+  }
+
+  const email = (decoded.email ?? '').trim().toLowerCase();
+  if (!email || decoded.email_verified !== true) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'A verified administrator email address is required.',
+    };
+  }
+
+  const displayName =
+    (typeof decoded.name === 'string' && decoded.name.trim()) ||
+    email.split('@')[0] ||
+    'CHENAB Admin';
+
+  const isBootstrapped = email === getBootstrappedAdminEmail();
+
+  // Check Firestore admins/{uid} registry when Admin SDK IAM is available
+  try {
+    const snap = await adminDb.collection('admins').doc(decoded.uid).get();
+    if (snap.exists) {
+      const data = snap.data() as {
+        email?: string;
+        role?: AdminRole;
+        active?: boolean;
+        displayName?: string;
+      };
+      const docEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+      const emailMatches = Boolean(docEmail) && docEmail === email;
+      if (
+        emailMatches &&
+        data.active === true &&
+        data.role &&
+        ['super_admin', 'admin', 'editor'].includes(data.role)
+      ) {
+        return {
+          ok: true,
+          decoded,
+          actor: {
+            uid: decoded.uid,
+            email,
+            displayName: data.displayName || displayName,
+            role: isBootstrapped ? 'super_admin' : data.role,
+            isBootstrapped,
+          },
+        };
+      }
+      if (!isBootstrapped) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Administrator account is inactive or unauthorized.',
+        };
+      }
+    }
+  } catch (error) {
+    if (!isBootstrapped) {
+      return {
+        ok: false,
+        status: 403,
+        error: isPermissionDeniedError(error)
+          ? 'Backend Firestore IAM access is not configured yet for non-bootstrapped admin lookup.'
+          : 'Unable to verify administrator role.',
+      };
+    }
+  }
+
+  if (isBootstrapped) {
+    return {
+      ok: true,
+      decoded,
+      actor: {
+        uid: decoded.uid,
+        email,
+        displayName,
+        role: 'super_admin',
+        isBootstrapped: true,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    error: 'This account is not authorized to access the CHENAB Admin Portal.',
+  };
+}
+
+export function generateAuditLogId(): string {
+  return `audit-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function buildAuditLogData(params: {
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  actor: VerifiedAdminActor;
+  summary: string;
+}) {
+  return {
+    action: params.action.slice(0, 80),
+    resourceType: params.resourceType.slice(0, 60),
+    resourceId: params.resourceId.slice(0, 128),
+    actorUid: params.actor.uid,
+    actorEmail: params.actor.email,
+    actorRole: params.actor.role,
+    summary: params.summary.slice(0, 500),
+    createdAt: FieldValue.serverTimestamp(),
+  };
+}
+
+export async function appendAuditLogAdminSdk(params: {
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  actor: VerifiedAdminActor;
+  summary: string;
+}): Promise<void> {
+  const id = generateAuditLogId();
+  await adminDb.collection('auditLogs').doc(id).set(buildAuditLogData(params));
+}
+
+/**
+ * Reads ONLY published content from Firestore for public website visitors.
+ * Draft/unpublished documents are strictly excluded.
+ */
+export async function readPublishedCmsFromAdminSdk(): Promise<CmsState | null> {
+  const [siteSnap, releasesSnap, artistsSnap, eventsSnap] = await Promise.all([
+    adminDb.collection('sitePages').doc('published').get(),
+    adminDb.collection('releases').where('publishStatus', '==', 'published').limit(100).get(),
+    adminDb.collection('artists').where('publishStatus', '==', 'published').limit(100).get(),
+    adminDb.collection('events').where('publishStatus', '==', 'published').limit(100).get(),
+  ]);
+
+  if (!siteSnap.exists) {
+    return null;
+  }
+
+  const site = siteSnap.data() as Record<string, unknown>;
+  if (site.publishStatus !== 'published') {
+    return null;
+  }
+
+  const releases = releasesSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsRelease),
+        id: d.id,
+      };
+    })
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  const artists = artistsSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsArtist),
+        id: d.id,
+      };
+    })
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  const events = eventsSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsEvent),
+        id: d.id,
+      };
+    })
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  return {
+    homepageHero: site.homepageHero as CmsState['homepageHero'],
+    aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+    promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
+    ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+    ...(site.homepageContent
+      ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
+      : {}),
+    ...(site.aboutContent ? { aboutContent: site.aboutContent as CmsState['aboutContent'] } : {}),
+    ...(site.siteSettings ? { siteSettings: site.siteSettings as CmsState['siteSettings'] } : {}),
+    releases,
+    artists,
+    events,
+    publishStatus: 'published',
+    publishedAt: serializeTimestamp(site.publishedAt),
+    updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
+    updatedAt: serializeTimestamp(site.updatedAt),
+  };
+}
+
+export async function readAdminWorkspaceFromAdminSdk(
+  actorRole: AdminRole = 'super_admin'
+): Promise<{
+  draftCms: CmsState | null;
+  publishedCms: CmsState | null;
+  mediaItems: MediaItem[];
+  demoSubmissions: DemoSubmissionEntry[];
+  ticketOrders: TicketOrderRecord[];
+  paymentTransactions: PaymentTransactionRecord[];
+  admins: AdminAccount[];
+  auditLogs: AuditLogEntry[];
+}> {
+  const includeAdminsRoster = actorRole === 'super_admin' || actorRole === 'admin';
+  const [
+    draftSnap,
+    publishedSnap,
+    releasesSnap,
+    artistsSnap,
+    eventsSnap,
+    mediaSnap,
+    demosSnap,
+    ticketOrdersSnap,
+    paymentsSnap,
+    adminsSnap,
+    logsSnap,
+  ] = await Promise.all([
+    adminDb.collection('sitePages').doc('draft').get(),
+    adminDb.collection('sitePages').doc('published').get(),
+    adminDb.collection('releases').limit(100).get(),
+    adminDb.collection('artists').limit(100).get(),
+    adminDb.collection('events').limit(100).get(),
+    adminDb.collection('mediaLibrary').limit(200).get(),
+    adminDb.collection('demoSubmissions').limit(100).get(),
+    adminDb.collection('ticketOrders').orderBy('createdAt', 'desc').limit(100).get(),
+    adminDb.collection('paymentTransactions').orderBy('createdAt', 'desc').limit(100).get(),
+    includeAdminsRoster ? adminDb.collection('admins').limit(100).get() : Promise.resolve(null),
+    adminDb.collection('auditLogs').orderBy('createdAt', 'desc').limit(100).get(),
+  ]);
+
+  const allReleases = releasesSnap.docs
+    .map((d) => ({ ...(d.data() as unknown as CmsRelease), id: d.id }))
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  const allArtists = artistsSnap.docs
+    .map((d) => ({ ...(d.data() as unknown as CmsArtist), id: d.id }))
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  const allEvents = eventsSnap.docs
+    .map((d) => ({ ...(d.data() as unknown as CmsEvent), id: d.id }))
+    .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+
+  const mapSiteDoc = (
+    snap: FirebaseFirestore.DocumentSnapshot,
+    onlyPublishedEntities: boolean
+  ): CmsState | null => {
+    if (!snap.exists) return null;
+    const site = snap.data() as Record<string, unknown>;
+    return {
+      homepageHero: site.homepageHero as CmsState['homepageHero'],
+      aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+      promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
+      ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+      ...(site.homepageContent
+        ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
+        : {}),
+      ...(site.aboutContent ? { aboutContent: site.aboutContent as CmsState['aboutContent'] } : {}),
+      ...(site.siteSettings ? { siteSettings: site.siteSettings as CmsState['siteSettings'] } : {}),
+      releases: onlyPublishedEntities
+        ? allReleases.filter((r) => r.publishStatus === 'published')
+        : allReleases,
+      artists: onlyPublishedEntities
+        ? allArtists.filter((a) => a.publishStatus === 'published')
+        : allArtists,
+      events: onlyPublishedEntities
+        ? allEvents.filter((e) => e.publishStatus === 'published')
+        : allEvents,
+      publishStatus: site.publishStatus === 'published' ? 'published' : 'draft',
+      publishedAt: serializeTimestamp(site.publishedAt),
+      updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
+      updatedAt: serializeTimestamp(site.updatedAt),
+    };
+  };
+
+  const mediaItems = mediaSnap.docs
+    .map((d) => ({ ...(d.data() as unknown as MediaItem), id: d.id }))
+    .sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+
+  const demoSubmissions = demosSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as DemoSubmissionEntry),
+        id: d.id,
+        createdAt: serializeTimestamp(data.createdAt),
+      };
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  const ticketOrders: TicketOrderRecord[] = ticketOrdersSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as TicketOrderRecord),
+        id: d.id,
+        createdAt: serializeTimestamp(data.createdAt),
+        updatedAt: serializeTimestamp(data.updatedAt),
+      };
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  const paymentTransactions: PaymentTransactionRecord[] = paymentsSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as PaymentTransactionRecord),
+        id: d.id,
+        createdAt: serializeTimestamp(data.createdAt),
+        updatedAt: serializeTimestamp(data.updatedAt),
+      };
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  const admins = adminsSnap
+    ? adminsSnap.docs
+        .map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            ...(data as unknown as AdminAccount),
+            uid: d.id,
+            createdAt: serializeTimestamp(data.createdAt),
+            updatedAt: serializeTimestamp(data.updatedAt),
+          };
+        })
+        .sort((a, b) => a.email.localeCompare(b.email))
+    : [];
+
+  const auditLogs = logsSnap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as AuditLogEntry),
+        id: d.id,
+        createdAt: serializeTimestamp(data.createdAt),
+      };
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  return {
+    draftCms: mapSiteDoc(draftSnap, false) ?? mapSiteDoc(publishedSnap, false),
+    publishedCms: mapSiteDoc(publishedSnap, true),
+    mediaItems,
+    demoSubmissions,
+    ticketOrders,
+    paymentTransactions,
+    admins,
+    auditLogs,
+  };
+}
+
+export async function saveMediaItemsToAdminSdk(
+  items: MediaItem[],
+  actor: VerifiedAdminActor
+): Promise<void> {
+  const batch = adminDb.batch();
+  for (const item of items) {
+    const ref = adminDb.collection('mediaLibrary').doc(item.id);
+    batch.set(
+      ref,
+      stripUndefined({
+        ...item,
+        uploadedByUid: actor.uid,
+      })
+    );
+  }
+  const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+  batch.set(
+    auditRef,
+    buildAuditLogData({
+      action: 'media.upload',
+      resourceType: 'mediaLibrary',
+      resourceId: items[0]?.id ?? 'batch',
+      actor,
+      summary: `Uploaded ${items.length} media ${items.length === 1 ? 'asset' : 'assets'} (${items.map((i) => i.displayName).join(', ').slice(0, 200)})`,
+    })
+  );
+  await batch.commit();
+}
+
+function buildPropagatedSiteUpdates(
+  data: Record<string, unknown>,
+  mediaId: string,
+  newUrl: string | undefined,
+  actorEmail: string
+) {
+  const hero = data.homepageHero as CmsState['homepageHero'] | undefined;
+  const about = data.aboutVisual as CmsState['aboutVisual'] | undefined;
+  const promos = (data.promotionalGraphics as CmsState['promotionalGraphics']) ?? [];
+  const ticketed = data.ticketedEvent as CmsState['ticketedEvent'] | undefined;
+
+  let changed = false;
+  const nextHero =
+    hero?.mediaId === mediaId
+      ? ((changed = true), { ...hero, mediaId: newUrl ? mediaId : '', imageUrl: newUrl ?? '' })
+      : hero;
+  const nextAbout =
+    about?.mediaId === mediaId
+      ? ((changed = true), { ...about, mediaId: newUrl ? mediaId : '', imageUrl: newUrl ?? '' })
+      : about;
+  const nextPromos = promos.map((p) => {
+    if (p.mediaId === mediaId) {
+      changed = true;
+      return { ...p, mediaId: newUrl ? mediaId : '', imageUrl: newUrl ?? '' };
+    }
+    return p;
+  });
+  const nextTicketed =
+    ticketed?.posterMediaId === mediaId
+      ? ((changed = true),
+        {
+          ...ticketed,
+          posterMediaId: newUrl ? mediaId : '',
+          posterImage: newUrl ?? '',
+        })
+      : ticketed;
+
+  if (!changed) return null;
+  return {
+    homepageHero: nextHero,
+    aboutVisual: nextAbout,
+    promotionalGraphics: nextPromos,
+    ticketedEvent: nextTicketed,
+    updatedBy: actorEmail,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+export async function updateMediaItemInAdminSdk(
+  item: MediaItem,
+  actor: VerifiedAdminActor,
+  summary: string,
+  options?: { propagateUrl?: boolean }
+): Promise<void> {
+  const propagateUrl = options?.propagateUrl === true;
+  await adminDb.runTransaction(async (tx) => {
+    const mediaRef = adminDb.collection('mediaLibrary').doc(item.id);
+    const existing = await tx.get(mediaRef);
+    const existingUid = existing.exists
+      ? (existing.data()?.uploadedByUid as string | undefined)
+      : undefined;
+
+    let draftSiteSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+    let pubSiteSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+    let relSnap: FirebaseFirestore.QuerySnapshot | null = null;
+    let artSnap: FirebaseFirestore.QuerySnapshot | null = null;
+    let evSnap: FirebaseFirestore.QuerySnapshot | null = null;
+
+    if (propagateUrl) {
+      [draftSiteSnap, pubSiteSnap, relSnap, artSnap, evSnap] = await Promise.all([
+        tx.get(adminDb.collection('sitePages').doc('draft')),
+        tx.get(adminDb.collection('sitePages').doc('published')),
+        tx.get(adminDb.collection('releases').where('coverMediaId', '==', item.id)),
+        tx.get(adminDb.collection('artists').where('portraitMediaId', '==', item.id)),
+        tx.get(adminDb.collection('events').where('posterMediaId', '==', item.id)),
+      ]);
+    }
+
+    tx.set(
+      mediaRef,
+      stripUndefined({
+        ...item,
+        uploadedByUid: existingUid ?? actor.uid,
+      }),
+      { merge: true }
+    );
+
+    if (propagateUrl) {
+      if (draftSiteSnap?.exists) {
+        const update = buildPropagatedSiteUpdates(
+          draftSiteSnap.data() as Record<string, unknown>,
+          item.id,
+          item.url,
+          actor.email
+        );
+        if (update) tx.update(draftSiteSnap.ref, update);
+      }
+      if (pubSiteSnap?.exists) {
+        const update = buildPropagatedSiteUpdates(
+          pubSiteSnap.data() as Record<string, unknown>,
+          item.id,
+          item.url,
+          actor.email
+        );
+        if (update) tx.update(pubSiteSnap.ref, update);
+      }
+      relSnap?.forEach((docSnap) => {
+        tx.update(docSnap.ref, {
+          coverImage: item.url,
+          coverMediaId: item.id,
+          updatedBy: actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+      artSnap?.forEach((docSnap) => {
+        tx.update(docSnap.ref, {
+          portraitImage: item.url,
+          portraitMediaId: item.id,
+          updatedBy: actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+      evSnap?.forEach((docSnap) => {
+        tx.update(docSnap.ref, {
+          posterImage: item.url,
+          posterMediaId: item.id,
+          updatedBy: actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+    }
+
+    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+    tx.create(
+      auditRef,
+      buildAuditLogData({
+        action: propagateUrl ? 'media.replace' : 'media.update',
+        resourceType: 'mediaLibrary',
+        resourceId: item.id,
+        actor,
+        summary,
+      })
+    );
+  });
+}
+
+export async function propagateMediaUrlInFirestoreAdminSdk(
+  mediaId: string,
+  newUrl: string | undefined,
+  actor: VerifiedAdminActor
+): Promise<void> {
+  await adminDb.runTransaction(async (tx) => {
+    const [draftSiteSnap, pubSiteSnap, relSnap, artSnap, evSnap] = await Promise.all([
+      tx.get(adminDb.collection('sitePages').doc('draft')),
+      tx.get(adminDb.collection('sitePages').doc('published')),
+      tx.get(adminDb.collection('releases').where('coverMediaId', '==', mediaId)),
+      tx.get(adminDb.collection('artists').where('portraitMediaId', '==', mediaId)),
+      tx.get(adminDb.collection('events').where('posterMediaId', '==', mediaId)),
+    ]);
+
+    if (draftSiteSnap.exists) {
+      const update = buildPropagatedSiteUpdates(
+        draftSiteSnap.data() as Record<string, unknown>,
+        mediaId,
+        newUrl,
+        actor.email
+      );
+      if (update) tx.update(draftSiteSnap.ref, update);
+    }
+    if (pubSiteSnap.exists) {
+      const update = buildPropagatedSiteUpdates(
+        pubSiteSnap.data() as Record<string, unknown>,
+        mediaId,
+        newUrl,
+        actor.email
+      );
+      if (update) tx.update(pubSiteSnap.ref, update);
+    }
+
+    relSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        coverImage: newUrl ?? '',
+        coverMediaId: newUrl ? mediaId : '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    artSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        portraitImage: newUrl ?? '',
+        portraitMediaId: newUrl ? mediaId : '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    evSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        posterImage: newUrl ?? '',
+        posterMediaId: newUrl ? mediaId : '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+  });
+}
+
+export async function deleteMediaRecordFromAdminSdk(
+  mediaId: string,
+  remoteDeleted: boolean,
+  actor: VerifiedAdminActor
+): Promise<void> {
+  await adminDb.runTransaction(async (tx) => {
+    const mediaRef = adminDb.collection('mediaLibrary').doc(mediaId);
+    const [mediaSnap, draftSiteSnap, pubSiteSnap, relSnap, artSnap, evSnap] = await Promise.all([
+      tx.get(mediaRef),
+      tx.get(adminDb.collection('sitePages').doc('draft')),
+      tx.get(adminDb.collection('sitePages').doc('published')),
+      tx.get(adminDb.collection('releases').where('coverMediaId', '==', mediaId)),
+      tx.get(adminDb.collection('artists').where('portraitMediaId', '==', mediaId)),
+      tx.get(adminDb.collection('events').where('posterMediaId', '==', mediaId)),
+    ]);
+
+    if (!mediaSnap.exists) {
+      throw new Error('MEDIA_NOT_FOUND');
+    }
+
+    tx.delete(mediaRef);
+
+    if (draftSiteSnap.exists) {
+      const update = buildPropagatedSiteUpdates(
+        draftSiteSnap.data() as Record<string, unknown>,
+        mediaId,
+        undefined,
+        actor.email
+      );
+      if (update) tx.update(draftSiteSnap.ref, update);
+    }
+    if (pubSiteSnap.exists) {
+      const update = buildPropagatedSiteUpdates(
+        pubSiteSnap.data() as Record<string, unknown>,
+        mediaId,
+        undefined,
+        actor.email
+      );
+      if (update) tx.update(pubSiteSnap.ref, update);
+    }
+
+    relSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        coverImage: '',
+        coverMediaId: '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    artSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        portraitImage: '',
+        portraitMediaId: '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    evSnap.forEach((docSnap) => {
+      tx.update(docSnap.ref, {
+        posterImage: '',
+        posterMediaId: '',
+        updatedBy: actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+    tx.create(
+      auditRef,
+      buildAuditLogData({
+        action: 'media.delete',
+        resourceType: 'mediaLibrary',
+        resourceId: mediaId,
+        actor,
+        summary: `Deleted media metadata ${mediaId} (remote ImageKit file ${remoteDeleted ? 'deleted by explicit confirmation' : 'preserved'})`,
+      })
+    );
+  });
+}
+
+export function resolveEntityPublishStatus(params: {
+  mode: 'draft' | 'publish';
+  requestedStatus?: PublishStatus;
+  existingStatus?: unknown;
+  actorRole: AdminRole;
+}): PublishStatus {
+  if (params.mode === 'draft' || params.actorRole === 'editor') {
+    // Draft saves and editor saves NEVER promote unpublished or new records to 'published'.
+    if (params.existingStatus === 'published') {
+      if (params.actorRole === 'editor') {
+        return 'published';
+      }
+      if (params.requestedStatus === 'draft' || params.requestedStatus === 'archived') {
+        return params.requestedStatus;
+      }
+      return 'published';
+    }
+    if (params.existingStatus === 'archived') {
+      if (params.actorRole === 'editor') {
+        return 'archived';
+      }
+      return params.requestedStatus === 'draft' ? 'draft' : 'archived';
+    }
+    if (params.actorRole !== 'editor' && params.requestedStatus === 'archived') {
+      return 'archived';
+    }
+    return 'draft';
+  }
+  if (
+    params.requestedStatus === 'draft' ||
+    params.requestedStatus === 'archived' ||
+    params.requestedStatus === 'published'
+  ) {
+    return params.requestedStatus;
+  }
+  return 'published';
+}
+
+export async function saveCmsViaAdminSdk(params: {
+  cms: CmsState;
+  mode: 'draft' | 'publish';
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  const { cms, mode, actor } = params;
+  if (mode === 'publish' && actor.role === 'editor') {
+    throw new Error('Editors are not permitted to publish live CMS content.');
+  }
+
+  const batch = adminDb.batch();
+
+  const sitePayload = stripUndefined({
+    publishStatus: mode === 'publish' ? 'published' : 'draft',
+    homepageHero: cms.homepageHero,
+    aboutVisual: cms.aboutVisual,
+    promotionalGraphics: cms.promotionalGraphics,
+    ticketedEvent: cms.ticketedEvent,
+    homepageContent: cms.homepageContent,
+    aboutContent: cms.aboutContent,
+    siteSettings: cms.siteSettings,
+    updatedBy: actor.email,
+    updatedAt: FieldValue.serverTimestamp(),
+    publishedAt: mode === 'publish' ? FieldValue.serverTimestamp() : undefined,
+  });
+
+  // Always keep draft in sync; publish additionally writes sitePages/published
+  batch.set(
+    adminDb.collection('sitePages').doc('draft'),
+    { ...sitePayload, publishStatus: 'draft' },
+    { merge: true }
+  );
+  if (mode === 'publish') {
+    batch.set(adminDb.collection('sitePages').doc('published'), sitePayload, { merge: true });
+  }
+
+  // Persist artists, releases, events preserving existing createdAt & draft isolation
+  const [existingReleases, existingArtists, existingEvents] = await Promise.all([
+    adminDb.collection('releases').get(),
+    adminDb.collection('artists').get(),
+    adminDb.collection('events').get(),
+  ]);
+
+  const existingReleaseMap = new Map(existingReleases.docs.map((d) => [d.id, d.data()]));
+  cms.releases.forEach((release, idx) => {
+    const prev = existingReleaseMap.get(release.id);
+    const ref = adminDb.collection('releases').doc(release.id);
+    batch.set(
+      ref,
+      stripUndefined({
+        ...release,
+        publishStatus: resolveEntityPublishStatus({
+          mode,
+          requestedStatus: release.publishStatus,
+          existingStatus: prev?.publishStatus,
+          actorRole: actor.role,
+        }),
+        sortOrder: idx,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+  });
+
+  const existingArtistMap = new Map(existingArtists.docs.map((d) => [d.id, d.data()]));
+  cms.artists.forEach((artist, idx) => {
+    const prev = existingArtistMap.get(artist.id);
+    const ref = adminDb.collection('artists').doc(artist.id);
+    batch.set(
+      ref,
+      stripUndefined({
+        ...artist,
+        publishStatus: resolveEntityPublishStatus({
+          mode,
+          requestedStatus: artist.publishStatus,
+          existingStatus: prev?.publishStatus,
+          actorRole: actor.role,
+        }),
+        sortOrder: idx,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+  });
+
+  const existingEventMap = new Map(existingEvents.docs.map((d) => [d.id, d.data()]));
+  cms.events.forEach((ev, idx) => {
+    const prev = existingEventMap.get(ev.id);
+    const ref = adminDb.collection('events').doc(ev.id);
+    batch.set(
+      ref,
+      stripUndefined({
+        ...ev,
+        publishStatus: resolveEntityPublishStatus({
+          mode,
+          requestedStatus: ev.publishStatus,
+          existingStatus: prev?.publishStatus,
+          actorRole: actor.role,
+        }),
+        sortOrder: idx,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+  });
+
+  const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+  batch.set(
+    auditRef,
+    buildAuditLogData({
+      action: mode === 'publish' ? 'cms.publish' : 'cms.save_draft',
+      resourceType: 'sitePages',
+      resourceId: mode === 'publish' ? 'published' : 'draft',
+      actor,
+      summary:
+        mode === 'publish'
+          ? `Published live website snapshot (${cms.releases.length} releases, ${cms.artists.length} artists, ${cms.events.length} events)`
+          : `Saved CMS draft (${cms.releases.length} releases, ${cms.artists.length} artists, ${cms.events.length} events)`,
+    })
+  );
+
+  await batch.commit();
+}
+
+export async function deleteCmsEntityAdminSdk(params: {
+  entityType: 'releases' | 'artists' | 'events';
+  id: string;
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  await adminDb.runTransaction(async (tx) => {
+    const ref = adminDb.collection(params.entityType).doc(params.id);
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      throw new Error('ENTITY_NOT_FOUND');
+    }
+    const labelMap: Record<'releases' | 'artists' | 'events', string> = {
+      releases: 'release.delete',
+      artists: 'artist.delete',
+      events: 'event.delete',
+    };
+    const data = snap.data() as { title?: string; name?: string };
+    const title = data.title || data.name || params.id;
+    tx.delete(ref);
+    tx.create(
+      adminDb.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: labelMap[params.entityType],
+        resourceType: params.entityType,
+        resourceId: params.id,
+        actor: params.actor,
+        summary: `Deleted ${params.entityType.slice(0, -1)} "${title}" (${params.id})`,
+      })
+    );
+  });
+}
+
+export async function updateDemoSubmissionAdminSdk(params: {
+  id: string;
+  reviewStatus: DemoReviewStatus;
+  reviewerNotes?: string;
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  const batch = adminDb.batch();
+  const demoRef = adminDb.collection('demoSubmissions').doc(params.id);
+  batch.update(demoRef, {
+    reviewStatus: params.reviewStatus,
+    ...(params.reviewerNotes !== undefined
+      ? { reviewerNotes: params.reviewerNotes.slice(0, 1000) }
+      : {}),
+  });
+  const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+  batch.set(
+    auditRef,
+    buildAuditLogData({
+      action: 'demo.review',
+      resourceType: 'demoSubmissions',
+      resourceId: params.id,
+      actor: params.actor,
+      summary: `Updated demo submission ${params.id} status to ${params.reviewStatus}`,
+    })
+  );
+  await batch.commit();
+}
+
+export async function updateTicketOrderAdminSdk(params: {
+  id: string;
+  status: TicketOrderStatus;
+  internalNotes?: string;
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  await adminDb.runTransaction(async (tx) => {
+    const ref = adminDb.collection('ticketOrders').doc(params.id);
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      throw new Error('ORDER_NOT_FOUND');
+    }
+    tx.update(
+      ref,
+      stripUndefined({
+        status: params.status,
+        internalNotes:
+          params.internalNotes !== undefined ? params.internalNotes.slice(0, 1000) : undefined,
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+    tx.create(
+      adminDb.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: 'ticket.update',
+        resourceType: 'ticketOrders',
+        resourceId: params.id,
+        actor: params.actor,
+        summary: `Updated ticket order ${params.id} status to ${params.status}`,
+      })
+    );
+  });
+}
+
+export async function updatePaymentTransactionAdminSdk(params: {
+  id: string;
+  status?: Extract<PaymentTransactionStatus, 'refund_requested' | 'refunded'>;
+  reconciliationStatus: PaymentReconciliationStatus;
+  refundReferenceId?: string;
+  refundReason?: string;
+  refundNotes?: string;
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  await adminDb.runTransaction(async (tx) => {
+    const ref = adminDb.collection('paymentTransactions').doc(params.id);
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      throw new Error('PAYMENT_NOT_FOUND');
+    }
+    tx.update(
+      ref,
+      stripUndefined({
+        status: params.status,
+        reconciliationStatus: params.reconciliationStatus,
+        refundReferenceId:
+          params.refundReferenceId !== undefined ? params.refundReferenceId.slice(0, 128) : undefined,
+        refundReason:
+          params.refundReason !== undefined ? params.refundReason.slice(0, 300) : undefined,
+        refundNotes:
+          params.refundNotes !== undefined ? params.refundNotes.slice(0, 1000) : undefined,
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+    tx.create(
+      adminDb.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: 'payment.update',
+        resourceType: 'paymentTransactions',
+        resourceId: params.id,
+        actor: params.actor,
+        summary: `Updated payment ${params.id} reconciliation=${params.reconciliationStatus}${params.status ? `, status=${params.status}` : ''}`,
+      })
+    );
+  });
+}
+
+export async function bootstrapSuperAdminAdminSdk(
+  actor: VerifiedAdminActor
+): Promise<{ status: 'created' | 'already_exists'; uid: string; email: string }> {
+  const bootstrapEmail = getBootstrappedAdminEmail();
+  if (!actor.isBootstrapped || actor.email !== bootstrapEmail) {
+    throw new Error('Only the verified primary owner email can run super_admin bootstrap.');
+  }
+
+  const outcome = await adminDb.runTransaction(async (tx) => {
+    const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
+    const existingByOwnerEmail = adminsSnap.docs.find(
+      (d) => String(d.data()?.email ?? '').trim().toLowerCase() === bootstrapEmail
+    );
+    if (existingByOwnerEmail) {
+      if (existingByOwnerEmail.id !== actor.uid) {
+        throw new Error(
+          'Primary owner email is already bound to a different administrator UID.'
+        );
+      }
+      return 'already_exists' as const;
+    }
+
+    const ref = adminDb.collection('admins').doc(actor.uid);
+    const snap = await tx.get(ref);
+    if (snap.exists) {
+      return 'already_exists' as const;
+    }
+
+    tx.create(ref, {
+      uid: actor.uid,
+      email: bootstrapEmail,
+      displayName: actor.displayName,
+      role: 'super_admin',
+      active: true,
+      addedBy: 'system-bootstrap',
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+    tx.create(
+      auditRef,
+      buildAuditLogData({
+        action: 'admin.bootstrap',
+        resourceType: 'admins',
+        resourceId: actor.uid,
+        actor,
+        summary: `Bootstrapped primary super_admin document for ${actor.email} (${actor.uid})`,
+      })
+    );
+    return 'created' as const;
+  });
+
+  return { status: outcome, uid: actor.uid, email: actor.email };
+}
+
+export async function upsertAdminAccountAdminSdk(params: {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: AdminRole;
+  active: boolean;
+  actor: VerifiedAdminActor;
+}): Promise<void> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const bootstrapEmail = getBootstrappedAdminEmail();
+
+  await adminDb.runTransaction(async (tx) => {
+    const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
+    const existingAdmins = adminsSnap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        uid: d.id,
+        email: String(data.email ?? ''),
+        role: (data.role as AdminRole) ?? 'editor',
+        active: data.active === true,
+      };
+    });
+
+    const guard = validateAdminAccountMutation({
+      actorUid: params.actor.uid,
+      actorEmail: params.actor.email,
+      actorRole: params.actor.role,
+      targetUid: params.uid,
+      targetEmail: normalizedEmail,
+      nextRole: params.role,
+      nextActive: params.active,
+      action: 'upsert',
+      existingAdmins,
+      bootstrappedEmail: bootstrapEmail,
+    });
+    if (!guard.allowed) {
+      throw new Error(guard.reason ?? 'Administrator role change rejected.');
+    }
+
+    const ref = adminDb.collection('admins').doc(params.uid);
+    const existing = await tx.get(ref);
+    const existingData = existing.exists
+      ? (existing.data() as Record<string, unknown>)
+      : undefined;
+
+    tx.set(ref, {
+      uid: params.uid,
+      // Identity fields (uid, email, addedBy, createdAt) remain immutable after creation
+      email: existingData ? String(existingData.email ?? normalizedEmail).toLowerCase() : normalizedEmail,
+      displayName: params.displayName.trim().slice(0, 120),
+      role: params.role,
+      active: params.active,
+      addedBy: existingData ? String(existingData.addedBy ?? params.actor.email) : params.actor.email,
+      createdAt: existingData ? existingData.createdAt : FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+    tx.create(
+      auditRef,
+      buildAuditLogData({
+        action: existing.exists ? 'admin.update_role' : 'admin.create',
+        resourceType: 'admins',
+        resourceId: params.uid,
+        actor: params.actor,
+        summary: `${existing.exists ? 'Updated' : 'Added'} admin ${normalizedEmail} (${params.role}, active=${params.active})`,
+      })
+    );
+  });
+}
+
+export async function deleteAdminAccountAdminSdk(
+  uid: string,
+  actor: VerifiedAdminActor
+): Promise<void> {
+  const bootstrapEmail = getBootstrappedAdminEmail();
+
+  await adminDb.runTransaction(async (tx) => {
+    const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
+    const existingAdmins = adminsSnap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        uid: d.id,
+        email: String(data.email ?? ''),
+        role: (data.role as AdminRole) ?? 'editor',
+        active: data.active === true,
+      };
+    });
+    const target = existingAdmins.find((a) => a.uid === uid);
+
+    const guard = validateAdminAccountMutation({
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      targetUid: uid,
+      targetEmail: target?.email ?? '',
+      action: 'delete',
+      existingAdmins,
+      bootstrappedEmail: bootstrapEmail,
+    });
+    if (!guard.allowed) {
+      throw new Error(guard.reason ?? 'Administrator deletion rejected.');
+    }
+
+    tx.delete(adminDb.collection('admins').doc(uid));
+    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+    tx.create(
+      auditRef,
+      buildAuditLogData({
+        action: 'admin.delete',
+        resourceType: 'admins',
+        resourceId: uid,
+        actor,
+        summary: `Removed administrator access for UID ${uid}`,
+      })
+    );
+  });
+}
+
+/**
+ * Strictly READ-ONLY dry-run check against Cloud Firestore.
+ * Inspects which authentic (sample-filtered) records would be created vs. skipped
+ * without writing, modifying, or deleting any Firestore documents.
+ */
+export async function dryRunMigrationAdminSdk(params: {
+  plan: FilteredMigrationPlan;
+  sourceFound: { localCmsFile: boolean; localMediaFile: boolean };
+  actor: VerifiedAdminActor;
+}): Promise<MigrationDryRunReport> {
+  const wouldCreate: MigrationDryRunReport['wouldCreate'] = {
+    sitePages: [],
+    artists: [],
+    releases: [],
+    events: [],
+    mediaLibrary: [],
+    admins: [],
+  };
+  const wouldSkipExisting: MigrationDryRunReport['wouldSkipExisting'] = {
+    sitePages: [],
+    artists: [],
+    releases: [],
+    events: [],
+    mediaLibrary: [],
+    admins: [],
+  };
+
+  const inspectDoc = async (
+    collectionName: string,
+    docId: string,
+    key: keyof MigrationDryRunReport['wouldCreate']
+  ) => {
+    const snap = await adminDb.collection(collectionName).doc(docId).get();
+    if (snap.exists) {
+      wouldSkipExisting[key].push(docId);
+    } else {
+      wouldCreate[key].push(docId);
+    }
+  };
+
+  // Never auto-publishes sitePages/published; only drafts genuine sitePages if supplied
+  if (params.plan.sitePagesDraft) {
+    await inspectDoc('sitePages', 'draft', 'sitePages');
+  }
+
+  for (const artist of params.plan.artists) {
+    await inspectDoc('artists', artist.id, 'artists');
+  }
+
+  for (const release of params.plan.releases) {
+    await inspectDoc('releases', release.id, 'releases');
+  }
+
+  for (const ev of params.plan.events) {
+    await inspectDoc('events', ev.id, 'events');
+  }
+
+  for (const media of params.plan.mediaItems) {
+    await inspectDoc('mediaLibrary', media.id, 'mediaLibrary');
+  }
+
+  await inspectDoc('admins', params.actor.uid, 'admins');
+
+  const totalWouldCreate =
+    wouldCreate.sitePages.length +
+    wouldCreate.artists.length +
+    wouldCreate.releases.length +
+    wouldCreate.events.length +
+    wouldCreate.mediaLibrary.length +
+    wouldCreate.admins.length;
+
+  return {
+    dryRun: true,
+    via: 'admin-sdk',
+    projectId: SERVER_FIREBASE_PROJECT_ID,
+    firestoreDatabaseId: SERVER_FIRESTORE_DATABASE_ID,
+    sourceFound: {
+      ...params.sourceFound,
+      sampleCatalogExcluded: true,
+    },
+    wouldCreate,
+    wouldSkipExisting,
+    excludedSampleIds: params.plan.excludedSampleIds,
+    totalWouldCreate,
+    hasAuthenticCatalogData: params.plan.hasAuthenticContent,
+  };
+}
+
+/**
+ * Non-destructive, idempotent migration of ONLY explicitly supplied & sample-filtered
+ * CHENAB records into Firestore. NEVER imports sampleCatalog.ts, NEVER auto-publishes
+ * sitePages/published, and NEVER overwrites or deletes existing Firestore documents.
+ */
+export async function migrateRecordsNonDestructiveAdminSdk(params: {
+  plan: FilteredMigrationPlan;
+  sourceFound: { localCmsFile: boolean; localMediaFile: boolean };
+  actor: VerifiedAdminActor;
+}): Promise<MigrationSummary> {
+  const created: MigrationCounts = {
+    sitePages: 0,
+    artists: 0,
+    releases: 0,
+    events: 0,
+    mediaLibrary: 0,
+    admins: 0,
+  };
+  const skipped: MigrationCounts = {
+    sitePages: 0,
+    artists: 0,
+    releases: 0,
+    events: 0,
+    mediaLibrary: 0,
+    admins: 0,
+  };
+
+  const createIfMissing = async (
+    collectionName: string,
+    docId: string,
+    payload: Record<string, unknown>,
+    counterKey: keyof MigrationCounts
+  ) => {
+    const ref = adminDb.collection(collectionName).doc(docId);
+    const snap = await ref.get();
+    if (snap.exists) {
+      skipped[counterKey] += 1;
+      return;
+    }
+    try {
+      await ref.create(stripUndefined(payload));
+      created[counterKey] += 1;
+    } catch (error) {
+      // Atomic idempotency guard against concurrent migration requests
+      const err = error as { code?: number | string };
+      if (err.code === 6 || err.code === 'already-exists') {
+        skipped[counterKey] += 1;
+        return;
+      }
+      throw error;
+    }
+  };
+
+  // Only import authentic sitePages into draft — NEVER auto-publish sitePages/published
+  if (params.plan.sitePagesDraft) {
+    await createIfMissing(
+      'sitePages',
+      'draft',
+      {
+        homepageHero: params.plan.sitePagesDraft.homepageHero,
+        aboutVisual: params.plan.sitePagesDraft.aboutVisual,
+        promotionalGraphics: params.plan.sitePagesDraft.promotionalGraphics,
+        ticketedEvent: params.plan.sitePagesDraft.ticketedEvent,
+        publishStatus: 'draft',
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      'sitePages'
+    );
+  }
+
+  for (let i = 0; i < params.plan.artists.length; i += 1) {
+    const artist = params.plan.artists[i];
+    await createIfMissing(
+      'artists',
+      artist.id,
+      {
+        ...artist,
+        publishStatus: artist.publishStatus === 'published' ? 'published' : 'draft',
+        sortOrder: artist.sortOrder ?? i,
+        updatedBy: params.actor.email,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      'artists'
+    );
+  }
+
+  for (let i = 0; i < params.plan.releases.length; i += 1) {
+    const release = params.plan.releases[i];
+    await createIfMissing(
+      'releases',
+      release.id,
+      {
+        ...release,
+        publishStatus: release.publishStatus === 'published' ? 'published' : 'draft',
+        sortOrder: release.sortOrder ?? i,
+        updatedBy: params.actor.email,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      'releases'
+    );
+  }
+
+  for (let i = 0; i < params.plan.events.length; i += 1) {
+    const ev = params.plan.events[i];
+    await createIfMissing(
+      'events',
+      ev.id,
+      {
+        ...ev,
+        publishStatus: ev.publishStatus === 'published' ? 'published' : 'draft',
+        sortOrder: ev.sortOrder ?? i,
+        updatedBy: params.actor.email,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      'events'
+    );
+  }
+
+  for (const media of params.plan.mediaItems) {
+    await createIfMissing(
+      'mediaLibrary',
+      media.id,
+      {
+        ...media,
+        uploadedByUid: media.uploadedByUid ?? params.actor.uid,
+      },
+      'mediaLibrary'
+    );
+  }
+
+  await createIfMissing(
+    'admins',
+    params.actor.uid,
+    {
+      uid: params.actor.uid,
+      email: params.actor.email,
+      displayName: params.actor.displayName,
+      role: params.actor.role,
+      active: true,
+      addedBy: params.actor.isBootstrapped ? 'system-bootstrap' : params.actor.email,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    'admins'
+  );
+
+  const totalCreated = Object.values(created).reduce((sum, n) => sum + n, 0);
+  if (totalCreated > 0) {
+    await appendAuditLogAdminSdk({
+      action: 'migration.import',
+      resourceType: 'firestore',
+      resourceId: SERVER_FIREBASE_PROJECT_ID,
+      actor: params.actor,
+      summary: `Confirmed non-destructive migration imported ${totalCreated} authentic records into Firestore (sample catalog excluded, zero overwrites).`,
+    });
+  }
+
+  return {
+    migrated: true,
+    via: 'admin-sdk',
+    created,
+    skipped,
+    excludedSamples: {
+      artists: params.plan.excludedSampleIds.artists.length,
+      releases: params.plan.excludedSampleIds.releases.length,
+      events: params.plan.excludedSampleIds.events.length,
+      mediaLibrary: params.plan.excludedSampleIds.mediaLibrary.length,
+      sitePagesExcluded: params.plan.excludedSampleIds.sitePagesExcluded,
+    },
+    sourceFound: params.sourceFound,
+  };
+}

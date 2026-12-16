@@ -1,8 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Minus, Plus, ShieldCheck } from 'lucide-react';
 import { MediaFrame } from '../components/MediaFrame';
 import { PageHeader } from '../components/PageHeader';
-import { SAMPLE_TICKETED_EVENT } from '../data/sampleCatalog';
+import { useCms } from '../lib/cmsContext';
 import {
   buildRazorpayOrderIntent,
   getRazorpayGatewayStatus,
@@ -26,11 +26,14 @@ interface PreparedReservation {
 }
 
 export function TicketPage() {
-  const event = SAMPLE_TICKETED_EVENT;
+  const { cms } = useCms();
+  const event = cms.ticketedEvent;
+  const categories = event?.categories ?? [];
+  const hasPublishedEvent = Boolean(event?.title?.trim()) && categories.length > 0;
   const gatewayStatus = useMemo(() => getRazorpayGatewayStatus(), []);
 
   const [booking, setBooking] = useState<TicketBookingInput>({
-    categoryId: event.categories[0].id,
+    categoryId: categories[0]?.id ?? '',
     quantity: 1,
     attendeeName: '',
     attendeeEmail: '',
@@ -39,23 +42,32 @@ export function TicketPage() {
   const [errors, setErrors] = useState<ValidationErrors<TicketBookingInput>>({});
   const [reservation, setReservation] = useState<PreparedReservation | null>(null);
 
-  const selectedCategory =
-    event.categories.find((item) => item.id === booking.categoryId) ?? event.categories[0];
+  useEffect(() => {
+    if (categories.length === 0) return;
+    setBooking((prev) => {
+      if (categories.some((item) => item.id === prev.categoryId)) {
+        return prev;
+      }
+      return { ...prev, categoryId: categories[0].id, quantity: 1 };
+    });
+  }, [categories]);
 
-  const maxAllowedForTier = Math.min(
-    selectedCategory.maxPerOrder,
-    selectedCategory.availableQuantity
-  );
+  const selectedCategory =
+    categories.find((item) => item.id === booking.categoryId) ?? categories[0];
+
+  const maxAllowedForTier = selectedCategory
+    ? Math.max(1, Math.min(selectedCategory.maxPerOrder, selectedCategory.availableQuantity))
+    : 1;
 
   const summary = useMemo(
-    () => calculateTicketOrder(event.categories, booking.categoryId, booking.quantity),
-    [event.categories, booking.categoryId, booking.quantity]
+    () => calculateTicketOrder(categories, booking.categoryId, booking.quantity),
+    [categories, booking.categoryId, booking.quantity]
   );
 
   const handleSelectCategory = (categoryId: string) => {
-    const nextCategory = event.categories.find((item) => item.id === categoryId);
+    const nextCategory = categories.find((item) => item.id === categoryId);
     const nextMax = nextCategory
-      ? Math.min(nextCategory.maxPerOrder, nextCategory.availableQuantity)
+      ? Math.max(1, Math.min(nextCategory.maxPerOrder, nextCategory.availableQuantity))
       : 1;
     setBooking((prev) => ({
       ...prev,
@@ -88,7 +100,7 @@ export function TicketPage() {
 
   const handleCheckoutIntent = (formEvent: React.FormEvent<HTMLFormElement>) => {
     formEvent.preventDefault();
-    const validationErrors = validateTicketBooking(booking, event.categories);
+    const validationErrors = validateTicketBooking(booking, categories);
     if (Object.keys(validationErrors).length > 0 || !summary) {
       setErrors(validationErrors);
       return;
@@ -104,13 +116,52 @@ export function TicketPage() {
     setErrors({});
   };
 
+  if (!hasPublishedEvent || !selectedCategory) {
+    return (
+      <>
+        <PageHeader
+          kicker="Tickets"
+          title="Event Tickets"
+          description="Ticket categories, venue details, and entry information for CHENAB Media live events."
+          meta="No active ticketed event"
+        />
+
+        <section className="mx-auto max-w-[1360px] px-6 py-14 lg:px-10 lg:py-20">
+          <div className="border-t border-[#222222] pt-10">
+            <h2 className="font-display text-2xl font-medium text-[#F5F5F5]">
+              No tickets are currently on sale.
+            </h2>
+            <p className="mt-3 max-w-2xl text-sm leading-relaxed text-[#888888]">
+              Ticket allocations and entry requirements open here when an official show is announced.
+            </p>
+
+            <div className="mt-8 flex flex-wrap items-center gap-4">
+              <Link
+                href="/events"
+                className="inline-flex min-h-[46px] items-center bg-[#F5F5F5] px-6 py-3 text-xs font-semibold tracking-[0.15em] text-[#0A0A0A] uppercase whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
+              >
+                View Events
+              </Link>
+              <Link
+                href="/refund-policy"
+                className="inline-flex min-h-[46px] items-center border border-[#2E2E2E] px-5 py-3 text-xs font-medium tracking-[0.14em] text-[#F5F5F5] uppercase whitespace-nowrap shrink-0 transition-colors hover:border-[#F5F5F5]"
+              >
+                Refund Policy
+              </Link>
+            </div>
+          </div>
+        </section>
+      </>
+    );
+  }
+
   return (
     <>
       <PageHeader
-        kicker="Official Ticketing Portal"
+        kicker="Tickets"
         title={event.title}
         description={event.subtitle}
-        meta={`${event.date} · ${event.venueName} · Razorpay Integration Ready`}
+        meta={`${event.date} · ${event.venueName}`}
       />
 
       <section className="mx-auto max-w-[1360px] px-6 py-16 lg:px-10 lg:py-24">

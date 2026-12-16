@@ -12,67 +12,68 @@ export const ROUTE_METADATA: Record<string, RouteSeoMeta> = {
     path: '/',
     title: 'CHENAB Media — Independent Music Company & Record Label',
     description:
-      'Independent by nature. CHENAB Media is an independent music company and record label based in the Chenab Valley, Jammu & Kashmir, India.',
+      'CHENAB Media is an independent music company and record label based in the Chenab Valley, Jammu & Kashmir, India.',
   },
   '/music': {
     path: '/music',
-    title: 'Music Catalogue — CHENAB Media',
-    description:
-      'Explore the CHENAB Media catalogue of independent releases, singles, EPs, and full-length projects.',
+    title: 'Music — CHENAB Media',
+    description: 'Singles, EPs, and albums released by CHENAB Media.',
   },
   '/artists': {
     path: '/artists',
     title: 'Artists — CHENAB Media',
-    description:
-      'Discover independent vocalists, producers, and visual collaborators connected with CHENAB Media.',
+    description: 'Vocalists, producers, and collaborators releasing with CHENAB Media.',
   },
   '/about': {
     path: '/about',
     title: 'About — CHENAB Media',
     description:
-      'Built independently, distributed globally. Learn about CHENAB Media, an independent music company rooted in the Chenab Valley.',
+      'Independent record label and music company based in the Chenab Valley, Jammu & Kashmir, India.',
   },
   '/events': {
     path: '/events',
     title: 'Events — CHENAB Media',
-    description:
-      'Upcoming independent hip-hop showcases, listening rooms, and live cultural events curated by CHENAB Media.',
+    description: 'Concerts, listening sessions, and live showcases presented by CHENAB Media.',
   },
   '/submit-demo': {
     path: '/submit-demo',
     title: 'Submit Demo — CHENAB Media',
     description:
-      'Have something worth hearing? Submit unreleased demos and independent music projects directly to CHENAB Media.',
+      'Share private streaming links to unreleased music for A&R review at CHENAB Media.',
   },
   '/contact': {
     path: '/contact',
     title: 'Contact — CHENAB Media',
     description:
-      'Contact CHENAB Media for general inquiries, press, event bookings, A&R submissions, and licensing.',
+      'Contact CHENAB Media at support@chenabmedia for general enquiries, concerts, ticket bookings, refunds, artist distribution, and partnerships.',
   },
   '/privacy': {
     path: '/privacy',
     title: 'Privacy Policy — CHENAB Media',
     description:
-      'Privacy Policy governing data handling, demo submissions, inquiries, and future event ticketing on chenabmedia.in.',
+      'Privacy Policy governing data handling, demo submissions, inquiries, and event ticketing on chenabmedia.in.',
   },
   '/terms': {
     path: '/terms',
     title: 'Terms & Conditions — CHENAB Media',
     description:
-      'Terms and Conditions governing website access, intellectual property, demo submissions, and live events for CHENAB Media.',
+      'Terms & Conditions for CHENAB Media covering chenabmedia.in access, music services, live concerts, ticket bookings, payments, refunds, and Indian law.',
   },
   '/refund-policy': {
     path: '/refund-policy',
     title: 'Refund & Cancellation Policy — CHENAB Media',
     description:
-      'Event ticket refund, cancellation, and postponement policy for CHENAB Media live showcases and events.',
+      'Refund & Cancellation Policy for CHENAB Media covering music services, concerts, live shows, online ticket bookings, duplicate payments, and support@chenabmedia.',
   },
   '/ticket': {
     path: '/ticket',
     title: 'Event Tickets — CHENAB Media',
-    description:
-      'Official CHENAB Media event ticketing portal prepared for independent hip-hop showcases and live sessions.',
+    description: 'Official ticket categories and venue details for CHENAB Media live events.',
+  },
+  '/admin': {
+    path: '/admin',
+    title: 'Admin Portal — CHENAB Media',
+    description: 'CHENAB Media internal administration portal.',
   },
 };
 

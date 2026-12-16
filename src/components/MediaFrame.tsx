@@ -1,4 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  buildImageKitSrcSet,
+  buildOptimizedImageUrl,
+  isSafeImageUrl,
+} from '../lib/imagekit';
 
 interface MediaFrameProps {
   src?: string;
@@ -11,10 +16,12 @@ interface MediaFrameProps {
   className?: string;
   imgClassName?: string;
   priority?: boolean;
+  optimizeWidth?: number;
+  sizes?: string;
+  squareVariant?: boolean;
 }
 
 function ArchivalPlate({
-  variant,
   label,
   sublabel,
 }: {
@@ -23,47 +30,12 @@ function ArchivalPlate({
   sublabel?: string;
 }) {
   return (
-    <div className="relative h-full w-full bg-[#111111] flex flex-col justify-between p-6 select-none overflow-hidden">
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 400 400"
-        className="absolute inset-0 h-full w-full opacity-25"
-        preserveAspectRatio="none"
-      >
-        {variant === 'studio-02' ? (
-          <>
-            <line x1="0" y1="120" x2="400" y2="120" stroke="#F5F5F5" strokeWidth="0.75" />
-            <line x1="0" y1="280" x2="400" y2="280" stroke="#F5F5F5" strokeWidth="0.75" />
-            <circle cx="200" cy="200" r="92" fill="none" stroke="#F5F5F5" strokeWidth="0.75" />
-            <circle cx="200" cy="200" r="24" fill="none" stroke="#F5F5F5" strokeWidth="0.75" />
-          </>
-        ) : variant === 'studio-03' ? (
-          <>
-            <line x1="133" y1="0" x2="133" y2="400" stroke="#F5F5F5" strokeWidth="0.75" />
-            <line x1="266" y1="0" x2="266" y2="400" stroke="#F5F5F5" strokeWidth="0.75" />
-            <rect x="76" y="76" width="248" height="248" fill="none" stroke="#F5F5F5" strokeWidth="0.75" />
-          </>
-        ) : (
-          <>
-            <line x1="0" y1="0" x2="400" y2="400" stroke="#F5F5F5" strokeWidth="0.75" />
-            <circle cx="200" cy="200" r="118" fill="none" stroke="#F5F5F5" strokeWidth="0.75" />
-            <circle cx="200" cy="200" r="14" fill="none" stroke="#F5F5F5" strokeWidth="0.75" />
-          </>
-        )}
-      </svg>
-
-      <div className="relative z-10 flex items-center justify-between text-[11px] font-mono tracking-[0.16em] text-[#999999] uppercase">
-        <span>CHENAB ARCHIVE</span>
-        <span>PLATE</span>
-      </div>
-
-      <div className="relative z-10 border-t border-[#262626] pt-4">
-        <p className="font-display text-sm font-medium tracking-[0.06em] text-[#F5F5F5]">
-          {label ?? 'Visual Asset Slot'}
+    <div className="flex h-full w-full flex-col justify-end bg-[#111111] p-5 select-none">
+      <div className="border-t border-[#222222] pt-3">
+        <p className="font-display text-sm font-medium text-[#E5E5E5]">
+          {label ?? 'Artwork Pending'}
         </p>
-        {sublabel ? (
-          <p className="mt-1 text-xs text-[#999999]">{sublabel}</p>
-        ) : null}
+        {sublabel ? <p className="mt-1 text-xs text-[#888888]">{sublabel}</p> : null}
       </div>
     </div>
   );
@@ -76,14 +48,47 @@ export function MediaFrame({
   plateVariant,
   plateLabel,
   plateSublabel,
-  bleedCrop = false,
   className = '',
   imgClassName = '',
   priority = false,
+  optimizeWidth = 1200,
+  sizes = '(max-width: 768px) 100vw, 50vw',
+  squareVariant,
 }: MediaFrameProps) {
   const [hasError, setHasError] = useState(false);
 
-  const showImage = Boolean(src) && !hasError;
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
+
+  const useSquareTransform =
+    squareVariant ?? aspectClass.split(/\s+/).includes('aspect-square');
+  const safeSrc = isSafeImageUrl(src) ? src : undefined;
+  const optimizedSrc = safeSrc
+    ? buildOptimizedImageUrl(
+        safeSrc,
+        useSquareTransform
+          ? {
+              width: optimizeWidth,
+              height: optimizeWidth,
+              crop: 'maintain_ratio',
+              focus: 'auto',
+              quality: 'auto',
+              format: 'auto',
+            }
+          : { width: optimizeWidth, quality: 'auto', format: 'auto' }
+      )
+    : undefined;
+  const srcSet = safeSrc
+    ? useSquareTransform
+      ? buildImageKitSrcSet(safeSrc, [400, 800, 1200], {
+          square: true,
+          crop: 'maintain_ratio',
+          focus: 'auto',
+        })
+      : buildImageKitSrcSet(safeSrc)
+    : undefined;
+  const showImage = Boolean(optimizedSrc) && !hasError;
 
   return (
     <div
@@ -91,15 +96,15 @@ export function MediaFrame({
     >
       {showImage ? (
         <img
-          src={src}
+          src={optimizedSrc}
+          srcSet={srcSet}
+          sizes={srcSet ? sizes : undefined}
           alt={alt}
           loading={priority ? 'eager' : 'lazy'}
           decoding={priority ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
           onError={() => setHasError(true)}
-          className={`h-full w-full object-cover transition-transform duration-500 ease-out ${
-            bleedCrop ? 'scale-[1.12]' : ''
-          } ${imgClassName}`}
+          className={`h-full w-full object-cover ${imgClassName}`}
         />
       ) : (
         <ArchivalPlate variant={plateVariant} label={plateLabel ?? alt} sublabel={plateSublabel} />

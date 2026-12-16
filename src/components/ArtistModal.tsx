@@ -63,7 +63,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
             <MediaFrame
               src={artist.portraitImage}
               alt={`${artist.name} portrait`}
-              aspectClass="aspect-[3/4]"
+              aspectClass="aspect-square"
               plateVariant={artist.portraitPlate}
               plateLabel={artist.name}
               plateSublabel={artist.discipline}
@@ -73,13 +73,13 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
           <div className="flex flex-col justify-between md:col-span-7">
             <div>
               <h3 className="font-mono text-[11px] tracking-[0.16em] text-[#999999] uppercase">
-                Profile Note
+                Biography
               </h3>
               <p className="mt-3 text-sm leading-relaxed text-[#CCCCCC]">{artist.bio}</p>
 
               <div className="mt-6 border-t border-[#222222] pt-5">
                 <h3 className="font-mono text-[11px] tracking-[0.16em] text-[#999999] uppercase">
-                  Associated Sample Releases
+                  Releases
                 </h3>
                 {artistReleases.length > 0 ? (
                   <ul className="mt-3 divide-y divide-[#1A1A1A]">
@@ -107,9 +107,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
                     ))}
                   </ul>
                 ) : (
-                  <p className="mt-3 text-sm text-[#888888]">
-                    Catalogue entries will appear here once official releases are scheduled.
-                  </p>
+                  <p className="mt-3 text-sm text-[#888888]">No published releases yet.</p>
                 )}
               </div>
             </div>

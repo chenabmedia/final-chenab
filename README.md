@@ -1,4 +1,4 @@
-# CHENAB Media — Official Website (`final-chenab`)
+# CHENAB Media — Official Website (`chenabmedia.in`)
 
 Official web platform for **CHENAB Media**, an independent music company and record label based in the Chenab Valley, Jammu & Kashmir, India (`chenabmedia.in`).
 
@@ -6,12 +6,15 @@ Design principle: **Less noise. Strong identity. Music first.**
 
 ---
 
-## Tech Stack
+## Architecture Overview (Zero-Budget Split Production)
 
-- **React 19 + TypeScript + Vite**
-- **Tailwind CSS v4** (strict monochrome palette: `#0A0A0A`, `#F5F5F5`, `#999999`, subtle dark hairline borders)
-- **Lucide Icons** (`lucide-react`)
-- **Zero backend lock-in** — structured local sample catalogue data so the site deploys immediately on Cloudflare Pages or Vercel
+- **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS v4 deployed as a static SPA on **Firebase Hosting (Spark plan)** under project **`chenab-media-production`**.
+- **Public Data Layer:** Public routes read published content directly from **Cloud Firestore `(default)`** (`src/lib/cmsContext.tsx`) with zero reliance on the Express backend and zero sample/placeholder data rendered publicly.
+- **Admin & Media Backend:** Standalone **Express API service** (`server.ts` -> `dist-server/server.js`) compatible with free-tier Node/Docker hosts (e.g., Render), handling Firebase Auth ID-token verification, RBAC (`super_admin` / `admin` / `editor`), ImageKit uploads, CMS publishing, and migration workflows.
+- **API Routing & CORS:**
+  - In development, frontend API calls use relative `"/api/..."` routed by Vite/Express on port `3000`.
+  - In production builds, `src/lib/apiUrl.ts` requires `VITE_API_BASE_URL` (e.g., `https://api.chenabmedia.in`) and never silently sends API traffic to Firebase Hosting's relative `/api` path.
+  - `src/server/corsConfig.ts` enforces strict origin allowlisting for `https://chenabmedia.in`, `https://www.chenabmedia.in`, `https://admin.chenabmedia.in` (plus explicit HTTPS origins in `CORS_ALLOWED_ORIGINS`), returning `403` for unknown origins and never using `*`.
 
 ---
 
@@ -24,12 +27,13 @@ Design principle: **Less noise. Strong identity. Music first.**
 | `/artists` | Artists directory + editorial profile modal |
 | `/about` | About CHENAB Media & label focus pillars |
 | `/events` | Upcoming showcases & live schedule |
-| `/submit-demo` | Validated demo submission workflow |
-| `/contact` | Label department directory (placeholder emails) & inquiry form |
-| `/ticket` | Razorpay-ready event ticketing portal (no fake payment processing) |
+| `/submit-demo` | Validated demo submission workflow (writes to Firestore with server-side/rules validation) |
+| `/contact` | Label department directory & inquiry submission |
+| `/ticket` | Razorpay-ready event ticketing portal |
 | `/privacy` | Privacy Policy |
 | `/terms` | Terms & Conditions |
-| `/refund-policy` | Refund & Cancellation Policy (prepared for Razorpay merchant compliance) |
+| `/refund-policy` | Refund & Cancellation Policy |
+| `/admin` | Protected CHENAB Admin Portal, CMS Publisher & ImageKit Media Library |
 
 ---
 
@@ -37,25 +41,35 @@ Design principle: **Less noise. Strong identity. Music first.**
 
 ```text
 ├── index.html                        # Entry HTML, SEO defaults, JSON-LD, Google Fonts
-├── public/_redirects                 # Cloudflare Pages SPA fallback routing
-├── vercel.json                       # Vercel SPA fallback routing
-├── .env.example                      # Public environment variables for future integrations
+├── firebase.json                     # Firebase Hosting (static dist/ SPA) + Firestore rules/indexes
+├── .firebaserc                       # Default Firebase project: chenab-media-production
+├── firebase-applet-config.json       # Non-secret client config for chenab-media-production
+├── firestore.rules                   # Public read (published only) & strict admin RBAC rules
+├── server.ts                         # Express API server (dev Vite middleware + production API/static)
+├── Dockerfile                        # Multi-stage Node 22 container for standalone Express host
+├── scripts/
+│   └── validate-docker-env.mjs       # Build-time guard requiring non-placeholder VITE_FIREBASE_API_KEY
+├── docs/
+│   ├── IMAGEKIT_BACKEND_SETUP.md     # Active Firebase Hosting (Spark) + Express + ImageKit guide
+│   └── CLOUD_RUN_DEPLOYMENT.md       # [HISTORICAL / OBSOLETE] Legacy Cloud Run reference
+├── tests/                            # Architecture, CORS, API URL, prod smoke, upload & config tests
 └── src/
-    ├── assets/images/                # Optimised monochrome editorial imagery
     ├── components/                   # Reusable UI (Navbar, Footer, MediaFrame, Modals, PageHeader)
     ├── data/
-    │   ├── siteConfig.ts             # Brand identity, navigation, social & contact placeholders
-    │   └── sampleCatalog.ts          # Clearly separated sample releases, artists, events & tickets
+    │   ├── siteConfig.ts             # Brand identity, navigation & legal/contact config
+    │   └── sampleCatalog.ts          # Admin-only migration baseline (strictly filtered from public UI)
     ├── lib/
-    │   ├── router.tsx                # Lightweight History API client router
-    │   ├── seo.ts                    # Per-route <title>, OpenGraph, and canonical metadata
-    │   ├── validation.ts             # Pure validation, filtering, and ticket math utilities
-    │   ├── validation.test.ts        # Unit tests (node:test via tsx)
-    │   └── payments/
-    │       └── razorpayAdapter.ts    # Isolated Razorpay readiness layer
-    ├── pages/                        # All 11 routes + 404 fallback
-    └── types/
-        └── domain.ts                 # Current & future expansion contracts (accounts, royalties, QR tickets)
+    │   ├── apiUrl.ts                 # Central API URL resolver (dev relative vs prod VITE_API_BASE_URL)
+    │   ├── adminApi.ts               # Authenticated Express API client
+    │   ├── cmsContext.tsx            # Direct Firestore public CMS reader (optional dev/API fallback)
+    │   ├── firebase.ts               # Firebase client SDK init (chenab-media-production, (default) DB)
+    │   └── adminRbac.ts              # Shared RBAC & anti-lockout validation rules
+    ├── server/
+    │   ├── corsConfig.ts             # Strict origin-allowlisted CORS middleware
+    │   ├── firebaseAdmin.ts          # Firebase Admin SDK + token/role verification
+    │   ├── imagekitClient.ts         # Fail-closed ImageKit server uploader
+    │   └── mediaSecurity.ts          # Bounded memory upload, MIME/header validation & concurrency lock
+    └── pages/                        # Public routes + AdminPortalPage
 ```
 
 ---
@@ -68,75 +82,38 @@ Design principle: **Less noise. Strong identity. Music first.**
 npm install
 ```
 
-2. Create a local environment file from `.env.example`:
+2. Create `.env.local` from `.env.example` and set your Firebase Web API key (plus any local ImageKit credentials for admin uploads):
 
 ```bash
 cp .env.example .env.local
 ```
 
-3. Start the development server on port `3000`:
+Required client variable in `.env.local`:
+
+```bash
+VITE_FIREBASE_API_KEY="<your-chenab-media-production-web-api-key>"
+```
+
+3. Start the local dev server on port `3000`:
 
 ```bash
 npm run dev
 ```
 
-4. Run TypeScript checks, unit tests, and production build:
+4. Run TypeScript checks, unit/architecture tests, production build, and smoke tests:
 
 ```bash
 npm run lint
-npx tsx --test src/lib/validation.test.ts
 npm run build
+npx tsx --test src/lib/adminRbac.test.ts src/lib/mediaUtils.test.ts src/lib/validation.test.ts src/lib/migrationFilter.test.ts tests/public.no-sample.test.ts tests/media.upload-unit.test.ts tests/firebase.config.test.ts tests/architecture.api-cors-docker.test.ts tests/backend.prod-smoke.test.ts
 ```
 
 ---
 
-## Replacing Placeholder Content
+## Building & Deploying
 
-All sample releases, artists, events, and ticket categories are isolated inside:
+See **`docs/IMAGEKIT_BACKEND_SETUP.md`** for the complete production checklist covering:
 
-- `src/data/sampleCatalog.ts`
-- `src/data/siteConfig.ts`
-
-Replace the entries in those two files with official CHENAB Media releases, streaming URLs, portraits, social handles, and contact emails when ready to go live.
-
----
-
-## Future Razorpay Integration (`/ticket`)
-
-Ticketing logic is intentionally separated into `src/lib/payments/razorpayAdapter.ts`:
-
-1. Complete Razorpay merchant KYC using `/privacy`, `/terms`, and `/refund-policy`.
-2. Add your public key `VITE_RAZORPAY_KEY_ID` to Cloudflare Pages or Vercel environment variables.
-3. Keep `RAZORPAY_KEY_SECRET` strictly on a server-side endpoint (Cloudflare Workers or Vercel Functions) that creates orders, verifies webhook signatures, and issues QR passes.
-
----
-
-## Connecting to GitHub (`final-chenab`)
-
-From the project root:
-
-```bash
-git init
-git add .
-git commit -m "Initial CHENAB Media official website"
-git branch -M main
-git remote add origin https://github.com/<your-github-username>/final-chenab.git
-git push -u origin main
-```
-
----
-
-## Deploying to Cloudflare Pages or Vercel (`chenabmedia.in`)
-
-### Cloudflare Pages
-1. Open **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**.
-2. Select the `final-chenab` repository.
-3. Set **Build command** to `npm run build` and **Build output directory** to `dist`.
-4. Add `VITE_SITE_URL=https://chenabmedia.in` under **Environment Variables**.
-5. Under **Custom Domains**, connect `chenabmedia.in` and `www.chenabmedia.in`. (`public/_redirects` handles SPA routing automatically.)
-
-### Vercel
-1. Import `final-chenab` in the Vercel dashboard.
-2. Keep the detected **Vite** preset (`npm run build`, output `dist`).
-3. Add `VITE_SITE_URL=https://chenabmedia.in` in Project Settings → Environment Variables.
-4. Connect `chenabmedia.in` under **Domains**. (`vercel.json` handles SPA routing automatically.)
+1. Building the Firebase Hosting SPA (`VITE_FIREBASE_API_KEY` + `VITE_API_BASE_URL` + `npm run build:client`).
+2. Deploying `hosting` and `firestore:rules` to `chenab-media-production` via Firebase CLI.
+3. Building and running the standalone Express backend (`Dockerfile` with `--build-arg VITE_FIREBASE_API_KEY=...` or `npm run build:server && npm start`), configuring ImageKit secrets, and connecting `CORS_ALLOWED_ORIGINS`.

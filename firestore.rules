@@ -1,0 +1,692 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isVerifiedUser() &&
+        'email' in request.auth.token &&
+        request.auth.token.email.lower() == 'shahtohid722@gmail.com';
+    }
+
+    function adminDocExists() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function adminDocData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function adminDocEmailMatches() {
+      return adminDocData().email.lower() == request.auth.token.email.lower();
+    }
+
+    function isActiveAdmin() {
+      return isBootstrappedSuperAdmin() || (
+        isVerifiedUser() &&
+        adminDocExists() &&
+        adminDocEmailMatches() &&
+        adminDocData().active == true &&
+        adminDocData().role in ['super_admin', 'admin', 'editor']
+      );
+    }
+
+    function isAdminOrSuper() {
+      return isBootstrappedSuperAdmin() || (
+        isVerifiedUser() &&
+        adminDocExists() &&
+        adminDocEmailMatches() &&
+        adminDocData().active == true &&
+        adminDocData().role in ['super_admin', 'admin']
+      );
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || (
+        isVerifiedUser() &&
+        adminDocExists() &&
+        adminDocEmailMatches() &&
+        adminDocData().active == true &&
+        adminDocData().role == 'super_admin'
+      );
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isReqString(data, key, minLen, maxLen) {
+      return key in data && data[key] is string && data[key].size() >= minLen && data[key].size() <= maxLen;
+    }
+
+    function isSafeHttpsUrl(val) {
+      return val is string && val.size() <= 1200 && (
+        val.size() == 0 ||
+        val.matches('^https://[^\\s]+$')
+      );
+    }
+
+    function isSafeUrlString(val) {
+      return val is string && val.size() <= 1200 && (
+        val.size() == 0 ||
+        val.matches('^https://[^\\s]+$') ||
+        val.matches('^/api/media/local/[a-zA-Z0-9._%\\-]+$')
+      );
+    }
+
+    function isSafeNavPath(val) {
+      return val is string && val.size() >= 1 && val.size() <= 200 && (
+        val == '/' ||
+        val.matches('^/[^/\\s][^\\s]*$') ||
+        val.matches('^https://[^\\s]+$')
+      );
+    }
+
+    function expectedAuditActorRole() {
+      return isBootstrappedSuperAdmin() ? 'super_admin' : adminDocData().role;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidArtist(data) {
+      return data.keys().hasAll([
+          'id', 'slug', 'name', 'discipline', 'origin', 'bio',
+          'publishStatus', 'sortOrder', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'slug', 'name', 'discipline', 'origin', 'bio',
+          'portraitImage', 'portraitMediaId', 'portraitPlate', 'socialLinks',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isReqString(data, 'slug', 1, 128) &&
+        isReqString(data, 'name', 1, 120) &&
+        isReqString(data, 'discipline', 1, 120) &&
+        isReqString(data, 'origin', 1, 120) &&
+        isReqString(data, 'bio', 1, 2000) &&
+        (!('portraitImage' in data) || isSafeUrlString(data.portraitImage)) &&
+        isOptString(data, 'portraitMediaId', 128) &&
+        isOptString(data, 'portraitPlate', 40) &&
+        (!('socialLinks' in data) || (
+          data.socialLinks is map &&
+          data.socialLinks.keys().hasOnly(['instagram', 'spotify', 'youtube']) &&
+          (!('instagram' in data.socialLinks) || isSafeHttpsUrl(data.socialLinks.instagram)) &&
+          (!('spotify' in data.socialLinks) || isSafeHttpsUrl(data.socialLinks.spotify)) &&
+          (!('youtube' in data.socialLinks) || isSafeHttpsUrl(data.socialLinks.youtube))
+        )) &&
+        data.publishStatus in ['draft', 'published', 'archived'] &&
+        data.sortOrder is number &&
+        (!('isSamplePlaceholder' in data) || data.isSamplePlaceholder is bool) &&
+        isReqString(data, 'updatedBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRelease(data) {
+      return data.keys().hasAll([
+          'id', 'catalogNumber', 'title', 'artistName', 'artistSlug',
+          'releaseType', 'releaseDate', 'streamingUrl', 'streamingLabel',
+          'notes', 'tracks', 'publishStatus', 'sortOrder',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'catalogNumber', 'title', 'artistName', 'artistSlug',
+          'releaseType', 'releaseDate', 'streamingUrl', 'streamingLabel',
+          'coverImage', 'coverMediaId', 'artworkPlate', 'notes', 'credits', 'tracks',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isReqString(data, 'catalogNumber', 1, 40) &&
+        isReqString(data, 'title', 1, 160) &&
+        isReqString(data, 'artistName', 1, 120) &&
+        isReqString(data, 'artistSlug', 1, 128) &&
+        data.releaseType in ['Single', 'EP', 'Album'] &&
+        isReqString(data, 'releaseDate', 1, 40) &&
+        isSafeHttpsUrl(data.streamingUrl) &&
+        isReqString(data, 'streamingLabel', 1, 80) &&
+        (!('coverImage' in data) || isSafeUrlString(data.coverImage)) &&
+        isOptString(data, 'coverMediaId', 128) &&
+        isOptString(data, 'artworkPlate', 40) &&
+        isReqString(data, 'notes', 0, 2000) &&
+        isOptString(data, 'credits', 1000) &&
+        data.tracks is list && data.tracks.size() <= 40 &&
+        (data.tracks.size() == 0 || (
+          data.tracks[0] is map &&
+          data.tracks[0].keys().hasOnly(['number', 'title', 'duration']) &&
+          isOptString(data.tracks[0], 'number', 20) &&
+          isReqString(data.tracks[0], 'title', 1, 160) &&
+          isReqString(data.tracks[0], 'duration', 1, 20)
+        )) &&
+        data.publishStatus in ['draft', 'published', 'archived'] &&
+        data.sortOrder is number &&
+        (!('isSamplePlaceholder' in data) || data.isSamplePlaceholder is bool) &&
+        isReqString(data, 'updatedBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll([
+          'id', 'slug', 'title', 'date', 'time', 'venue', 'city', 'status',
+          'description', 'ticketPath', 'lineupNote',
+          'publishStatus', 'sortOrder', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'slug', 'title', 'date', 'time', 'venue', 'city', 'status',
+          'posterImage', 'posterMediaId', 'description', 'ticketPath', 'lineupNote',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isReqString(data, 'slug', 1, 128) &&
+        isReqString(data, 'title', 1, 180) &&
+        isReqString(data, 'date', 1, 80) &&
+        isReqString(data, 'time', 1, 80) &&
+        isReqString(data, 'venue', 1, 160) &&
+        isReqString(data, 'city', 1, 120) &&
+        data.status in ['Announced', 'Tickets Pending', 'Tickets Live', 'Archive'] &&
+        (!('posterImage' in data) || isSafeUrlString(data.posterImage)) &&
+        isOptString(data, 'posterMediaId', 128) &&
+        isReqString(data, 'description', 1, 2000) &&
+        isSafeNavPath(data.ticketPath) &&
+        isReqString(data, 'lineupNote', 0, 500) &&
+        data.publishStatus in ['draft', 'published', 'archived'] &&
+        data.sortOrder is number &&
+        (!('isSamplePlaceholder' in data) || data.isSamplePlaceholder is bool) &&
+        isReqString(data, 'updatedBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHeroVisual(hero) {
+      return hero is map &&
+        hero.keys().hasAll(['mediaId', 'imageUrl', 'alt']) &&
+        hero.keys().hasOnly(['mediaId', 'imageUrl', 'alt']) &&
+        isOptString(hero, 'mediaId', 128) &&
+        isSafeUrlString(hero.imageUrl) &&
+        isOptString(hero, 'alt', 300);
+    }
+
+    function isValidAboutVisual(about) {
+      return about is map &&
+        about.keys().hasAll(['mediaId', 'imageUrl', 'alt', 'caption']) &&
+        about.keys().hasOnly(['mediaId', 'imageUrl', 'alt', 'caption']) &&
+        isOptString(about, 'mediaId', 128) &&
+        isSafeUrlString(about.imageUrl) &&
+        isOptString(about, 'alt', 300) &&
+        isOptString(about, 'caption', 300);
+    }
+
+    function isValidPromoGraphic(promo) {
+      return promo is map &&
+        promo.keys().hasAll(['id', 'title', 'subtitle', 'mediaId', 'imageUrl', 'linkPath']) &&
+        promo.keys().hasOnly(['id', 'title', 'subtitle', 'mediaId', 'imageUrl', 'linkPath']) &&
+        isValidId(promo.id) &&
+        isOptString(promo, 'title', 180) &&
+        isOptString(promo, 'subtitle', 300) &&
+        isOptString(promo, 'mediaId', 128) &&
+        isSafeUrlString(promo.imageUrl) &&
+        isSafeNavPath(promo.linkPath);
+    }
+
+    function isValidTicketedEvent(te) {
+      return te is map &&
+        te.keys().hasOnly([
+          'id', 'title', 'subtitle', 'date', 'doorsOpen',
+          'venueName', 'venueAddress', 'ageRestriction',
+          'posterImage', 'posterMediaId', 'bookingNotes',
+          'categories', 'isSamplePlaceholder'
+        ]) &&
+        isOptString(te, 'id', 128) &&
+        isOptString(te, 'title', 180) &&
+        isOptString(te, 'subtitle', 300) &&
+        isOptString(te, 'date', 100) &&
+        isOptString(te, 'doorsOpen', 100) &&
+        isOptString(te, 'venueName', 180) &&
+        isOptString(te, 'venueAddress', 300) &&
+        isOptString(te, 'ageRestriction', 120) &&
+        (!('posterImage' in te) || isSafeUrlString(te.posterImage)) &&
+        isOptString(te, 'posterMediaId', 128) &&
+        (!('bookingNotes' in te) || (te.bookingNotes is list && te.bookingNotes.size() <= 20)) &&
+        (!('categories' in te) || (te.categories is list && te.categories.size() <= 20)) &&
+        (!('isSamplePlaceholder' in te) || te.isSamplePlaceholder is bool);
+    }
+
+    function isValidHomepageContent(hc) {
+      return hc is map &&
+        hc.keys().hasOnly([
+          'kicker', 'headline', 'subtitle', 'primaryCtaLabel', 'secondaryCtaLabel',
+          'aboutHeading', 'aboutLead', 'aboutBody', 'demoHeading', 'demoBody'
+        ]) &&
+        isOptString(hc, 'kicker', 120) &&
+        isOptString(hc, 'headline', 160) &&
+        isOptString(hc, 'subtitle', 400) &&
+        isOptString(hc, 'primaryCtaLabel', 60) &&
+        isOptString(hc, 'secondaryCtaLabel', 60) &&
+        isOptString(hc, 'aboutHeading', 120) &&
+        isOptString(hc, 'aboutLead', 500) &&
+        isOptString(hc, 'aboutBody', 800) &&
+        isOptString(hc, 'demoHeading', 120) &&
+        isOptString(hc, 'demoBody', 400);
+    }
+
+    function isValidAboutContent(ac) {
+      return ac is map &&
+        ac.keys().hasOnly([
+          'headline', 'description', 'leadParagraph', 'bodyParagraph', 'pillars'
+        ]) &&
+        isOptString(ac, 'headline', 160) &&
+        isOptString(ac, 'description', 400) &&
+        isOptString(ac, 'leadParagraph', 800) &&
+        isOptString(ac, 'bodyParagraph', 1200) &&
+        (!('pillars' in ac) || (ac.pillars is list && ac.pillars.size() <= 8));
+    }
+
+    function isValidSiteSettings(ss) {
+      return ss is map &&
+        ss.keys().hasOnly([
+          'brandName', 'tagline', 'location', 'contactEmail',
+          'instagramUrl', 'youtubeUrl', 'spotifyUrl'
+        ]) &&
+        isOptString(ss, 'brandName', 80) &&
+        isOptString(ss, 'tagline', 300) &&
+        isOptString(ss, 'location', 160) &&
+        (!('contactEmail' in ss) || (
+          ss.contactEmail is string &&
+          ss.contactEmail.size() <= 160 &&
+          (ss.contactEmail.size() == 0 || ss.contactEmail.matches('^[^@\\s]+@[^@\\s]+$'))
+        )) &&
+        (!('instagramUrl' in ss) || isSafeHttpsUrl(ss.instagramUrl)) &&
+        (!('youtubeUrl' in ss) || isSafeHttpsUrl(ss.youtubeUrl)) &&
+        (!('spotifyUrl' in ss) || isSafeHttpsUrl(ss.spotifyUrl));
+    }
+
+    function isValidSitePage(data) {
+      return data.keys().hasAll([
+          'publishStatus', 'homepageHero', 'aboutVisual',
+          'promotionalGraphics', 'ticketedEvent', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'publishStatus', 'homepageHero', 'aboutVisual',
+          'promotionalGraphics', 'ticketedEvent',
+          'homepageContent', 'aboutContent', 'siteSettings',
+          'updatedBy', 'publishedAt', 'updatedAt'
+        ]) &&
+        data.publishStatus in ['draft', 'published'] &&
+        isValidHeroVisual(data.homepageHero) &&
+        isValidAboutVisual(data.aboutVisual) &&
+        data.promotionalGraphics is list && data.promotionalGraphics.size() <= 20 &&
+        (data.promotionalGraphics.size() == 0 || isValidPromoGraphic(data.promotionalGraphics[0])) &&
+        isValidTicketedEvent(data.ticketedEvent) &&
+        (!('homepageContent' in data) || isValidHomepageContent(data.homepageContent)) &&
+        (!('aboutContent' in data) || isValidAboutContent(data.aboutContent)) &&
+        (!('siteSettings' in data) || isValidSiteSettings(data.siteSettings)) &&
+        isReqString(data, 'updatedBy', 1, 128) &&
+        (!('publishedAt' in data) || data.publishedAt is timestamp) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMediaAsset(data) {
+      return data.keys().hasAll([
+          'id', 'imagekitFileId', 'originalFilename', 'displayName',
+          'url', 'thumbnailUrl', 'fileType', 'fileSize', 'width', 'height',
+          'category', 'folder', 'associatedEntityType', 'associatedEntityId',
+          'storageProvider', 'uploadedAt', 'uploadedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'imagekitFileId', 'originalFilename', 'displayName',
+          'url', 'thumbnailUrl', 'fileType', 'fileSize', 'width', 'height',
+          'category', 'folder', 'associatedEntityType', 'associatedEntityId',
+          'storageProvider', 'uploadedAt', 'uploadedBy', 'uploadedByUid'
+        ]) &&
+        isValidId(data.id) &&
+        isReqString(data, 'imagekitFileId', 1, 256) &&
+        isReqString(data, 'originalFilename', 1, 200) &&
+        isReqString(data, 'displayName', 1, 140) &&
+        isSafeUrlString(data.url) &&
+        isSafeUrlString(data.thumbnailUrl) &&
+        isReqString(data, 'fileType', 1, 64) &&
+        data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 10485760 &&
+        data.width is number && data.width >= 0 && data.width <= 20000 &&
+        data.height is number && data.height >= 0 && data.height <= 20000 &&
+        data.category in [
+          'Artist photographs', 'Release artwork', 'Event posters',
+          'Homepage banners', 'Promotional graphics', 'General media'
+        ] &&
+        isReqString(data, 'folder', 1, 200) &&
+        data.associatedEntityType in ['none', 'artist', 'release', 'event', 'homepage', 'about', 'promo'] &&
+        isReqString(data, 'associatedEntityId', 0, 128) &&
+        data.storageProvider in ['imagekit', 'local-preview'] &&
+        isReqString(data, 'uploadedAt', 1, 64) &&
+        isReqString(data, 'uploadedBy', 1, 128) &&
+        isOptString(data, 'uploadedByUid', 128);
+    }
+
+    function isValidDemoSubmission(data) {
+      return data.keys().hasAll([
+          'referenceId', 'artistName', 'email', 'location',
+          'projectTitle', 'streamingLink', 'genreOrStyle',
+          'notes', 'rightsConfirmed', 'reviewStatus',
+          'submittedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'referenceId', 'artistName', 'email', 'location',
+          'projectTitle', 'streamingLink', 'genreOrStyle',
+          'notes', 'rightsConfirmed', 'reviewStatus',
+          'reviewerNotes', 'submittedAt', 'createdAt'
+        ]) &&
+        isReqString(data, 'referenceId', 4, 64) &&
+        isReqString(data, 'artistName', 1, 120) &&
+        isReqString(data, 'email', 5, 160) &&
+        data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') &&
+        isReqString(data, 'location', 1, 120) &&
+        isReqString(data, 'projectTitle', 1, 160) &&
+        isSafeHttpsUrl(data.streamingLink) &&
+        data.streamingLink.size() >= 8 &&
+        isReqString(data, 'genreOrStyle', 1, 120) &&
+        isReqString(data, 'notes', 0, 2000) &&
+        data.rightsConfirmed == true &&
+        data.reviewStatus in ['new', 'reviewing', 'shortlisted', 'archived'] &&
+        isOptString(data, 'reviewerNotes', 1000) &&
+        isReqString(data, 'submittedAt', 1, 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'active',
+          'addedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'active',
+          'addedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isReqString(data, 'email', 5, 160) &&
+        isReqString(data, 'displayName', 1, 120) &&
+        data.role in ['super_admin', 'admin', 'editor'] &&
+        data.active is bool &&
+        isReqString(data, 'addedBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'resourceType', 'resourceId',
+          'actorUid', 'actorEmail', 'actorRole', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'action', 'resourceType', 'resourceId',
+          'actorUid', 'actorEmail', 'actorRole', 'summary', 'createdAt'
+        ]) &&
+        isReqString(data, 'action', 1, 80) &&
+        isReqString(data, 'resourceType', 1, 60) &&
+        isReqString(data, 'resourceId', 1, 128) &&
+        isReqString(data, 'actorUid', 1, 128) &&
+        isReqString(data, 'actorEmail', 1, 160) &&
+        data.actorRole in ['super_admin', 'admin', 'editor'] &&
+        isReqString(data, 'summary', 1, 500) &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Collection Match Blocks
+
+    // Artists: public may read ONLY published entries; admins manage draft & published
+    match /artists/{artistId} {
+      allow get: if isValidId(artistId) && (
+        (resource != null && existing().publishStatus == 'published') || isActiveAdmin()
+      );
+      allow list: if resource.data.publishStatus == 'published' || isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(artistId) &&
+        isValidArtist(incoming()) &&
+        incoming().id == artistId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().publishStatus == 'draft' ? isActiveAdmin() : isAdminOrSuper());
+      allow update: if isVerifiedUser() &&
+        isValidId(artistId) &&
+        isValidArtist(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug', 'name', 'discipline', 'origin', 'bio',
+          'portraitImage', 'portraitMediaId', 'portraitPlate', 'socialLinks',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder', 'updatedBy', 'updatedAt'
+        ]) &&
+        ((incoming().publishStatus == 'draft' && existing().publishStatus == 'draft')
+          ? isActiveAdmin()
+          : isAdminOrSuper());
+      allow delete: if isVerifiedUser() && isValidId(artistId) && isAdminOrSuper();
+    }
+
+    // Releases: public may read ONLY published entries; admins manage draft & published
+    match /releases/{releaseId} {
+      allow get: if isValidId(releaseId) && (
+        (resource != null && existing().publishStatus == 'published') || isActiveAdmin()
+      );
+      allow list: if resource.data.publishStatus == 'published' || isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(releaseId) &&
+        isValidRelease(incoming()) &&
+        incoming().id == releaseId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().publishStatus == 'draft' ? isActiveAdmin() : isAdminOrSuper());
+      allow update: if isVerifiedUser() &&
+        isValidId(releaseId) &&
+        isValidRelease(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'catalogNumber', 'title', 'artistName', 'artistSlug',
+          'releaseType', 'releaseDate', 'streamingUrl', 'streamingLabel',
+          'coverImage', 'coverMediaId', 'artworkPlate', 'notes', 'credits', 'tracks',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder', 'updatedBy', 'updatedAt'
+        ]) &&
+        ((incoming().publishStatus == 'draft' && existing().publishStatus == 'draft')
+          ? isActiveAdmin()
+          : isAdminOrSuper());
+      allow delete: if isVerifiedUser() && isValidId(releaseId) && isAdminOrSuper();
+    }
+
+    // Events: public may read ONLY published entries; admins manage draft & published
+    match /events/{eventId} {
+      allow get: if isValidId(eventId) && (
+        (resource != null && existing().publishStatus == 'published') || isActiveAdmin()
+      );
+      allow list: if resource.data.publishStatus == 'published' || isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(eventId) &&
+        isValidEvent(incoming()) &&
+        incoming().id == eventId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().publishStatus == 'draft' ? isActiveAdmin() : isAdminOrSuper());
+      allow update: if isVerifiedUser() &&
+        isValidId(eventId) &&
+        isValidEvent(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug', 'title', 'date', 'time', 'venue', 'city', 'status',
+          'posterImage', 'posterMediaId', 'description', 'ticketPath', 'lineupNote',
+          'publishStatus', 'sortOrder', 'isSamplePlaceholder', 'updatedBy', 'updatedAt'
+        ]) &&
+        ((incoming().publishStatus == 'draft' && existing().publishStatus == 'draft')
+          ? isActiveAdmin()
+          : isAdminOrSuper());
+      allow delete: if isVerifiedUser() && isValidId(eventId) && isAdminOrSuper();
+    }
+
+    // Website pages & settings: strictly separate 'published' (public get) and 'draft' (admin-only)
+    match /sitePages/{pageId} {
+      allow get: if isValidId(pageId) && (
+        (pageId == 'published' && (resource == null || existing().publishStatus == 'published')) ||
+        isActiveAdmin()
+      );
+      allow list: if isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        pageId in ['published', 'draft'] &&
+        isValidSitePage(incoming()) &&
+        incoming().publishStatus == pageId &&
+        incoming().updatedAt == request.time &&
+        (pageId == 'draft' ? isActiveAdmin() : isAdminOrSuper());
+      allow update: if isVerifiedUser() &&
+        pageId in ['published', 'draft'] &&
+        isValidSitePage(incoming()) &&
+        incoming().publishStatus == pageId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'homepageHero', 'aboutVisual', 'promotionalGraphics',
+          'ticketedEvent', 'homepageContent', 'aboutContent', 'siteSettings',
+          'updatedBy', 'publishedAt', 'updatedAt'
+        ]) &&
+        (pageId == 'draft' ? isActiveAdmin() : isAdminOrSuper());
+      allow delete: if false;
+    }
+
+    // Media Library metadata: strictly admin-only
+    match /mediaLibrary/{mediaId} {
+      allow get: if isVerifiedUser() && isValidId(mediaId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(mediaId) &&
+        isValidMediaAsset(incoming()) &&
+        incoming().id == mediaId &&
+        (!('uploadedByUid' in incoming()) || incoming().uploadedByUid == request.auth.uid) &&
+        isActiveAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(mediaId) &&
+        isValidMediaAsset(incoming()) &&
+        incoming().id == existing().id &&
+        (!('uploadedByUid' in existing()) || incoming().uploadedByUid == existing().uploadedByUid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'imagekitFileId', 'originalFilename', 'displayName',
+          'url', 'thumbnailUrl', 'fileType', 'fileSize', 'width', 'height',
+          'category', 'folder', 'associatedEntityType', 'associatedEntityId',
+          'storageProvider', 'uploadedAt', 'uploadedBy', 'uploadedByUid'
+        ]) &&
+        isActiveAdmin();
+      allow delete: if isVerifiedUser() && isValidId(mediaId) && isAdminOrSuper();
+    }
+
+    // Demo Submissions: public may submit (create only); PII strictly isolated to admins
+    match /demoSubmissions/{submissionId} {
+      allow get: if isVerifiedUser() && isValidId(submissionId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create: if isValidId(submissionId) &&
+        isValidDemoSubmission(incoming()) &&
+        incoming().reviewStatus == 'new' &&
+        !('reviewerNotes' in incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(submissionId) &&
+        isValidDemoSubmission(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().referenceId == existing().referenceId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'reviewStatus', 'reviewerNotes'
+        ]) &&
+        isActiveAdmin();
+      allow delete: if isVerifiedUser() && isValidId(submissionId) && isAdminOrSuper();
+    }
+
+    // Admin Accounts & RBAC Roles:
+    // - NO public registration, NO direct client-side role mutations or escalations.
+    // - All admin creation, role changes, suspension, and deletion MUST execute
+    //   exclusively through the trusted Express backend (Firebase Admin SDK).
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() && isValidId(adminUid) && (
+        request.auth.uid == adminUid || isAdminOrSuper()
+      );
+      allow list: if isVerifiedUser() && isAdminOrSuper();
+      allow create, update, delete: if false;
+    }
+
+    // Audit Logs: strictly immutable append-only admin ledger
+    match /auditLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().actorEmail.lower() == request.auth.token.email.lower() &&
+        incoming().createdAt == request.time &&
+        isActiveAdmin() &&
+        incoming().actorRole == expectedAuditActorRole();
+      allow update, delete: if false;
+    }
+
+    // Ticket Orders: strictly isolated to verified admins; no client-side creation or deletion
+    match /ticketOrders/{orderId} {
+      allow get: if isVerifiedUser() && isValidId(orderId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create: if false;
+      allow update: if isVerifiedUser() &&
+        isValidId(orderId) &&
+        isAdminOrSuper() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'internalNotes', 'updatedAt', 'updatedBy'
+        ]) &&
+        incoming().status in ['pending', 'confirmed', 'checked_in', 'cancelled', 'refunded'] &&
+        isOptString(incoming(), 'internalNotes', 1000) &&
+        isReqString(incoming(), 'updatedBy', 1, 128) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Payment Transactions: strictly isolated to verified admins; no client-side creation or deletion
+    match /paymentTransactions/{transactionId} {
+      allow get: if isVerifiedUser() && isValidId(transactionId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create: if false;
+      allow update: if isVerifiedUser() &&
+        isValidId(transactionId) &&
+        isAdminOrSuper() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reconciliationStatus', 'refundReferenceId',
+          'refundReason', 'refundNotes', 'updatedAt', 'updatedBy'
+        ]) &&
+        (incoming().status == existing().status || incoming().status in ['refund_requested', 'refunded']) &&
+        incoming().reconciliationStatus in ['unreconciled', 'matched', 'mismatch', 'resolved'] &&
+        isOptString(incoming(), 'refundReferenceId', 128) &&
+        isOptString(incoming(), 'refundReason', 500) &&
+        isOptString(incoming(), 'refundNotes', 1000) &&
+        isReqString(incoming(), 'updatedBy', 1, 128) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

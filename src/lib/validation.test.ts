@@ -10,12 +10,13 @@ import {
   calculateTicketOrder,
   filterReleases,
   formatInr,
+  isValidEmailAddress,
   validateContactInquiry,
   validateDemoSubmission,
   validateTicketBooking,
 } from './validation';
 
-test('validateDemoSubmission rejects incomplete or invalid fields and accepts valid payload', () => {
+test('validateDemoSubmission rejects incomplete or invalid fields (including http:// URLs) and accepts valid payload', () => {
   const invalidErrors = validateDemoSubmission({
     artistName: '',
     email: 'not-an-email',
@@ -34,6 +35,22 @@ test('validateDemoSubmission rejects incomplete or invalid fields and accepts va
   assert.ok(invalidErrors.streamingLink);
   assert.ok(invalidErrors.genreOrStyle);
   assert.ok(invalidErrors.rightsConfirmed);
+
+  const insecureUrlErrors = validateDemoSubmission({
+    artistName: 'Test Artist',
+    email: 'artist@chenabmedia.in',
+    location: 'Doda, J&K',
+    projectTitle: 'Valley Study',
+    streamingLink: 'http://soundcloud.com/example/private-demo',
+    genreOrStyle: 'Underground Hip-Hop',
+    notes: 'Produced independently.',
+    rightsConfirmed: true,
+  });
+  assert.ok(insecureUrlErrors.streamingLink);
+
+  assert.equal(isValidEmailAddress('admin@chenabmedia.in'), true);
+  assert.equal(isValidEmailAddress('a@b'), false);
+  assert.equal(isValidEmailAddress('user @example.com'), false);
 
   const validErrors = validateDemoSubmission({
     artistName: 'Test Artist',

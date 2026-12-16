@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "Artist": {
+      "title": "Artist",
+      "description": "CHENAB Media artist roster profile with draft/published visibility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "discipline": { "type": "string", "maxLength": 120 },
+        "origin": { "type": "string", "maxLength": 120 },
+        "bio": { "type": "string", "maxLength": 2000 },
+        "portraitImage": { "type": "string", "maxLength": 1000 },
+        "portraitMediaId": { "type": "string", "maxLength": 128 },
+        "portraitPlate": { "type": "string", "maxLength": 40 },
+        "socialLinks": { "type": "object" },
+        "publishStatus": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "sortOrder": { "type": "number" },
+        "isSamplePlaceholder": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "name", "discipline", "origin", "bio", "publishStatus", "sortOrder", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "Release": {
+      "title": "Release",
+      "description": "CHENAB Media music release catalogue entry with draft/published/archived visibility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "catalogNumber": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 160 },
+        "artistName": { "type": "string", "maxLength": 120 },
+        "artistSlug": { "type": "string", "maxLength": 128 },
+        "releaseType": { "type": "string", "enum": ["Single", "EP", "Album"] },
+        "releaseDate": { "type": "string", "maxLength": 40 },
+        "streamingUrl": { "type": "string", "maxLength": 1000 },
+        "streamingLabel": { "type": "string", "maxLength": 80 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "coverMediaId": { "type": "string", "maxLength": 128 },
+        "artworkPlate": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "credits": { "type": "string", "maxLength": 1000 },
+        "tracks": { "type": "array" },
+        "publishStatus": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "sortOrder": { "type": "number" },
+        "isSamplePlaceholder": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "catalogNumber", "title", "artistName", "artistSlug", "releaseType", "releaseDate", "streamingUrl", "streamingLabel", "notes", "tracks", "publishStatus", "sortOrder", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "EventRecord": {
+      "title": "EventRecord",
+      "description": "CHENAB Media live event or showcase entry with draft/published/archived visibility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 180 },
+        "date": { "type": "string", "maxLength": 80 },
+        "time": { "type": "string", "maxLength": 80 },
+        "venue": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Announced", "Tickets Pending", "Tickets Live", "Archive"] },
+        "posterImage": { "type": "string", "maxLength": 1000 },
+        "posterMediaId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "ticketPath": { "type": "string", "maxLength": 200 },
+        "lineupNote": { "type": "string", "maxLength": 500 },
+        "publishStatus": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "sortOrder": { "type": "number" },
+        "isSamplePlaceholder": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "title", "date", "time", "venue", "city", "status", "description", "ticketPath", "lineupNote", "publishStatus", "sortOrder", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "SitePageConfig": {
+      "title": "SitePageConfig",
+      "description": "Website pages, homepage hero, about visual, promotions, copy overrides, general settings, and ticketing configuration separated into published and draft documents.",
+      "type": "object",
+      "properties": {
+        "publishStatus": { "type": "string", "enum": ["draft", "published"] },
+        "homepageHero": { "type": "object" },
+        "aboutVisual": { "type": "object" },
+        "promotionalGraphics": { "type": "array" },
+        "ticketedEvent": { "type": "object" },
+        "homepageContent": { "type": "object" },
+        "aboutContent": { "type": "object" },
+        "siteSettings": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["publishStatus", "homepageHero", "aboutVisual", "promotionalGraphics", "ticketedEvent", "updatedBy", "updatedAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "ImageKit Media Library metadata stored in Firestore (admin-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "imagekitFileId": { "type": "string", "maxLength": 256 },
+        "originalFilename": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 140 },
+        "url": { "type": "string", "maxLength": 1200 },
+        "thumbnailUrl": { "type": "string", "maxLength": 1200 },
+        "fileType": { "type": "string", "maxLength": 64 },
+        "fileSize": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "category": { "type": "string", "maxLength": 64 },
+        "folder": { "type": "string", "maxLength": 200 },
+        "associatedEntityType": { "type": "string", "enum": ["none", "artist", "release", "event", "homepage", "about", "promo"] },
+        "associatedEntityId": { "type": "string", "maxLength": 128 },
+        "storageProvider": { "type": "string", "enum": ["imagekit", "local-preview"] },
+        "uploadedAt": { "type": "string", "maxLength": 64 },
+        "uploadedBy": { "type": "string", "maxLength": 128 },
+        "uploadedByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "imagekitFileId", "originalFilename", "displayName", "url", "thumbnailUrl", "fileType", "fileSize", "width", "height", "category", "folder", "associatedEntityType", "associatedEntityId", "storageProvider", "uploadedAt", "uploadedBy"]
+    },
+    "DemoSubmission": {
+      "title": "DemoSubmission",
+      "description": "Public artist demo submission (public create, admin-only read/review).",
+      "type": "object",
+      "properties": {
+        "referenceId": { "type": "string", "maxLength": 64 },
+        "artistName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 120 },
+        "projectTitle": { "type": "string", "maxLength": 160 },
+        "streamingLink": { "type": "string", "maxLength": 1000 },
+        "genreOrStyle": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "rightsConfirmed": { "type": "boolean" },
+        "reviewStatus": { "type": "string", "enum": ["new", "reviewing", "shortlisted", "archived"] },
+        "reviewerNotes": { "type": "string", "maxLength": 1000 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referenceId", "artistName", "email", "location", "projectTitle", "streamingLink", "genreOrStyle", "notes", "rightsConfirmed", "reviewStatus", "submittedAt", "createdAt"]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Authorized CHENAB Media administrator account and RBAC role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "editor"] },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "active", "addedBy", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit trail recording every CHENAB Media admin action.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "maxLength": 80 },
+        "resourceType": { "type": "string", "maxLength": 60 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "resourceType", "resourceId", "actorUid", "actorEmail", "actorRole", "summary", "createdAt"]
+    },
+    "TicketOrder": {
+      "title": "TicketOrder",
+      "description": "Ticket booking order record managed by admins (no client-side creation).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "referenceId": { "type": "string", "maxLength": 64 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventTitle": { "type": "string", "maxLength": 180 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "quantity": { "type": "number" },
+        "unitPriceInr": { "type": "number" },
+        "totalAmountInr": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "attendeeName": { "type": "string", "maxLength": 120 },
+        "attendeeEmail": { "type": "string", "maxLength": 160 },
+        "attendeePhone": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "checked_in", "cancelled", "refunded"] },
+        "paymentStatus": { "type": "string", "enum": ["pending", "authorized", "captured", "failed", "refund_requested", "refunded"] },
+        "paymentTransactionId": { "type": "string", "maxLength": 128 },
+        "internalNotes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "referenceId", "eventId", "eventTitle", "categoryId", "categoryName", "quantity", "unitPriceInr", "totalAmountInr", "currency", "attendeeName", "attendeeEmail", "attendeePhone", "status", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Payment gateway transaction and reconciliation record managed by admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderReferenceId": { "type": "string", "maxLength": 64 },
+        "provider": { "type": "string", "enum": ["razorpay"] },
+        "providerOrderId": { "type": "string", "maxLength": 128 },
+        "providerPaymentId": { "type": "string", "maxLength": 128 },
+        "amountInr": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "status": { "type": "string", "enum": ["pending", "authorized", "captured", "failed", "refund_requested", "refunded"] },
+        "reconciliationStatus": { "type": "string", "enum": ["unreconciled", "matched", "mismatch", "resolved"] },
+        "refundReferenceId": { "type": "string", "maxLength": 128 },
+        "refundReason": { "type": "string", "maxLength": 500 },
+        "refundNotes": { "type": "string", "maxLength": 1000 },
+        "customerEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "orderId", "orderReferenceId", "provider", "providerOrderId", "providerPaymentId", "amountInr", "currency", "status", "reconciliationStatus", "customerEmail", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/artists/{artistId}": {
+      "schema": { "$ref": "#/entities/Artist" },
+      "description": "CHENAB artist profiles; public reads strictly restricted to publishStatus == 'published'."
+    },
+    "/releases/{releaseId}": {
+      "schema": { "$ref": "#/entities/Release" },
+      "description": "CHENAB music releases; public reads strictly restricted to publishStatus == 'published'."
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "#/entities/EventRecord" },
+      "description": "CHENAB events and showcases; public reads strictly restricted to publishStatus == 'published'."
+    },
+    "/sitePages/{pageId}": {
+      "schema": { "$ref": "#/entities/SitePageConfig" },
+      "description": "Website pages, homepage hero, about visual, promotions, copy overrides, general settings, and ticketing config split into 'published' (public read) and 'draft' (admin-only)."
+    },
+    "/mediaLibrary/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "ImageKit Media Library metadata; strictly admin-only read/write."
+    },
+    "/demoSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/DemoSubmission" },
+      "description": "Artist demo submissions; public create with strict validation, strictly admin-only read/update/delete."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Authorized admin accounts and RBAC roles; client writes disabled (trusted backend Admin SDK only)."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin audit log; admin-only read and append."
+    },
+    "/ticketOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/TicketOrder" },
+      "description": "Ticket booking orders; admin-only read and status/notes updates."
+    },
+    "/paymentTransactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "Payment transaction and refund reconciliation ledger; admin-only read and reconciliation/refund tracking updates."
+    }
+  }
+}
