@@ -4,8 +4,16 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
+  const definedEnv: Record<string, string> = {};
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('VITE_') && process.env[key] !== undefined) {
+      definedEnv[`import.meta.env.${key}`] = JSON.stringify(process.env[key]);
+    }
+  }
+
   return {
+    define: definedEnv,
     plugins: [
       react(),
       tailwindcss(),
