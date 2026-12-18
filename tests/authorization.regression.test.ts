@@ -402,3 +402,79 @@ test('Regression: saveCmsViaAdminSdk writes sitePages/draft, sitePages/published
   assert.equal(Object.keys(store.auditLogs).length, 1);
 });
 
+test('Regression: readPublishedCmsFromAdminSdk returns null safely when Admin SDK credentials are invalid or Firestore fails', async () => {
+  const { readPublishedCmsFromAdminSdk } = await import('../src/server/firebaseAdmin');
+
+  let firestoreCalled = false;
+  const trackingDb = {
+    collection: () => {
+      firestoreCalled = true;
+      throw new Error('Should not query Firestore when credentials are invalid');
+    },
+  };
+
+  // 1. Invalid credentials short-circuit before touching Firestore
+  const invalidResult = await readPublishedCmsFromAdminSdk({
+    credentialStatus: { mode: 'invalid', valid: false, reason: 'Invalid JSON' },
+    dbClient: trackingDb as any,
+  });
+  assert.equal(invalidResult, null);
+  assert.equal(firestoreCalled, false);
+
+  // 2. Infra / ADC / permission failure during Firestore read resolves to null cleanly
+  const failingDb = {
+    collection: () => ({
+      doc: () => ({
+        get: async () => {
+          throw new Error('Could not load the default credentials.');
+        },
+      }),
+      where: () => ({
+        limit: () => ({
+          get: async () => ({ docs: [] }),
+        }),
+      }),
+    }),
+  };
+  const infraFailResult = await readPublishedCmsFromAdminSdk({
+    credentialStatus: { mode: 'adc', valid: true },
+    dbClient: failingDb as any,
+  });
+  assert.equal(infraFailResult, null);
+
+  // 3. Valid credentials & published snapshot return published CMS data
+  const validDb = {
+    collection: (col: string) => {
+      if (col === 'sitePages') {
+        return {
+          doc: () => ({
+            get: async () => ({
+              exists: true,
+              data: () => ({
+                publishStatus: 'published',
+                homepageHero: { mediaId: 'm1', imageUrl: 'https://ik.imagekit.io/chenab/h.jpg', alt: 'H' },
+                aboutVisual: { mediaId: 'm2', imageUrl: 'https://ik.imagekit.io/chenab/a.jpg', alt: 'A', caption: 'C' },
+                promotionalGraphics: [],
+                ticketedEvent: { id: 'ev-1', title: 'Live' },
+              }),
+            }),
+          }),
+        };
+      }
+      return {
+        where: () => ({
+          limit: () => ({
+            get: async () => ({ docs: [] }),
+          }),
+        }),
+      };
+    },
+  };
+  const published = await readPublishedCmsFromAdminSdk({
+    credentialStatus: { mode: 'service_account_json', valid: true },
+    dbClient: validDb as any,
+  });
+  assert.ok(published);
+  assert.equal(published.publishStatus, 'published');
+  assert.equal(published.homepageHero.imageUrl, 'https://ik.imagekit.io/chenab/h.jpg');
+});

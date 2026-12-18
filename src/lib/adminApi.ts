@@ -4,6 +4,9 @@ import type {
   AdminRole,
   AssociatedEntityType,
   AuditLogEntry,
+  CmsArtist,
+  CmsEvent,
+  CmsRelease,
   CmsState,
   DemoReviewStatus,
   DemoSubmissionEntry,
@@ -14,6 +17,7 @@ import type {
   PaymentReconciliationStatus,
   PaymentTransactionRecord,
   PaymentTransactionStatus,
+  PublishStatus,
   TicketOrderRecord,
   TicketOrderStatus,
 } from '../types/media';
@@ -24,6 +28,7 @@ import {
   fetchAdminWorkspaceClient,
   migrateRecordsNonDestructiveClient,
   saveCmsClient,
+  saveCmsEntityClient,
   saveMediaItemsClient,
   updateDemoSubmissionClient,
   updateMediaItemClient,
@@ -45,8 +50,14 @@ function canUsePreviewClientFallback(clientFallbackAllowed?: boolean): boolean {
   return Boolean(import.meta.env.DEV && clientFallbackAllowed === true);
 }
 
-const TRANSIENT_HTTP_STATUSES = new Set([502, 504]);
-const COLD_START_BACKOFF_MS = [350, 900] as const;
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+const NON_RETRYABLE_503_CODES = new Set([
+  'ADMIN_SDK_CREDENTIALS_INVALID',
+  'ADMIN_SDK_IAM_REQUIRED',
+  'ADMIN_SDK_SERVICE_ACCOUNT_ERROR',
+  'IMAGEKIT_NOT_CONFIGURED',
+]);
+export const COLD_START_BACKOFF_MS = [1000, 2000, 3000, 4000, 4000, 4000] as const;
 
 export function formatAdminNetworkError(url: string, error: unknown): Error {
   if (error instanceof ApiConfigurationError) {
@@ -68,24 +79,47 @@ export function formatAdminNetworkError(url: string, error: unknown): Error {
   return error instanceof Error ? error : new Error(`Unable to reach CHENAB Admin API (${host}).`);
 }
 
-async function fetchWithTransientRetry(
+async function isNonRetryable503Response(response: Response): Promise<boolean> {
+  if (response.status !== 503) return false;
+  try {
+    const payload = (await response.clone().json()) as { code?: unknown };
+    return typeof payload?.code === 'string' && NON_RETRYABLE_503_CODES.has(payload.code);
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchWithTransientRetry(
   url: string,
   init: RequestInit,
-  options: { retryOnTransient?: boolean } = {}
+  options: {
+    retryOnTransient?: boolean;
+    backoffMs?: readonly number[];
+    fetchFn?: typeof fetch;
+  } = {}
 ): Promise<Response> {
-  const maxRetries = options.retryOnTransient ? COLD_START_BACKOFF_MS.length : 0;
+  const method = (init.method ?? 'GET').toUpperCase();
+  const allowTransientRetry = Boolean(
+    options.retryOnTransient && (method === 'GET' || method === 'HEAD')
+  );
+  const schedule = allowTransientRetry ? (options.backoffMs ?? COLD_START_BACKOFF_MS) : [];
+  const maxRetries = schedule.length;
+  const fetchImpl = options.fetchFn ?? fetch;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
-      const response = await fetch(url, init);
+      const response = await fetchImpl(url, init);
       if (attempt < maxRetries && TRANSIENT_HTTP_STATUSES.has(response.status)) {
-        await new Promise((resolve) => setTimeout(resolve, COLD_START_BACKOFF_MS[attempt]));
+        if (await isNonRetryable503Response(response)) {
+          return response;
+        }
+        await new Promise((resolve) => setTimeout(resolve, schedule[attempt]));
         continue;
       }
       return response;
     } catch (error) {
       if (attempt < maxRetries && error instanceof TypeError) {
-        await new Promise((resolve) => setTimeout(resolve, COLD_START_BACKOFF_MS[attempt]));
+        await new Promise((resolve) => setTimeout(resolve, schedule[attempt]));
         continue;
       }
       throw formatAdminNetworkError(url, error);
@@ -267,7 +301,7 @@ export async function updateMediaMetadata(
   updatedItem: MediaItem
 ): Promise<MediaItem> {
   try {
-    const response = await fetch(
+    const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/media/${encodeURIComponent(updatedItem.id)}`),
       {
         method: 'PATCH',
@@ -276,7 +310,8 @@ export async function updateMediaMetadata(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ item: updatedItem }),
-      }
+      },
+      { retryOnTransient: false }
     );
     const payload = await parseResponse<{ item: MediaItem }>(response);
     return payload.item;
@@ -304,12 +339,13 @@ export async function deleteMediaRecord(
   if (deleteRemoteAsset) params.set('deleteRemoteAsset', 'true');
   const qs = params.toString();
 
-  const response = await fetch(
+  const response = await fetchWithTransientRetry(
     resolveApiUrl(`/api/admin/media/${encodeURIComponent(target.id)}${qs ? `?${qs}` : ''}`),
     {
       method: 'DELETE',
       headers: authHeaders(token),
-    }
+    },
+    { retryOnTransient: false }
   );
   const payload = await parseResponse<{
     ok: boolean;
@@ -335,14 +371,18 @@ export async function saveDraftCms(
   cms: CmsState
 ): Promise<void> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/cms/draft'), {
-      method: 'PUT',
-      headers: {
-        ...authHeaders(token),
-        'Content-Type': 'application/json',
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/draft'),
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ cms }),
       },
-      body: JSON.stringify({ cms }),
-    });
+      { retryOnTransient: false }
+    );
     await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
@@ -359,19 +399,62 @@ export async function publishLiveCms(
   cms: CmsState
 ): Promise<void> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/cms/publish'), {
-      method: 'POST',
-      headers: {
-        ...authHeaders(token),
-        'Content-Type': 'application/json',
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/publish'),
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ cms }),
       },
-      body: JSON.stringify({ cms }),
-    });
+      { retryOnTransient: false }
+    );
     await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
       await saveCmsClient({ cms, mode: 'publish', actor });
       return;
+    }
+    throw error;
+  }
+}
+
+export async function saveCmsEntityRecord(
+  token: string,
+  actor: ClientAdminActor,
+  params: {
+    entityType: 'releases' | 'artists' | 'events';
+    entity: CmsRelease | CmsArtist | CmsEvent;
+    sortOrder?: number;
+    mode: 'draft' | 'publish';
+  }
+): Promise<{ publishStatus: PublishStatus }> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl(
+        `/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(params.entity.id)}`
+      ),
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          entity: params.entity,
+          sortOrder: params.sortOrder,
+          mode: params.mode,
+        }),
+      },
+      { retryOnTransient: false }
+    );
+    const payload = await parseResponse<{ ok: boolean; publishStatus: PublishStatus }>(response);
+    return { publishStatus: payload.publishStatus };
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return saveCmsEntityClient({ ...params, actor });
     }
     throw error;
   }
@@ -426,22 +509,30 @@ export async function runNonDestructiveMigration(
   }
 
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/migrate'), {
-      method: 'POST',
-      headers: {
-        ...authHeaders(token),
-        'Content-Type': 'application/json',
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/migrate'),
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ confirmed: true }),
       },
-      body: JSON.stringify({ confirmed: true }),
-    });
+      { retryOnTransient: false }
+    );
     const payload = await parseResponse<{ summary: MigrationSummary }>(response);
     return payload.summary;
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
-      const snapResponse = await fetch(resolveApiUrl('/api/admin/migration/snapshot'), {
-        headers: authHeaders(token),
-        cache: 'no-store',
-      });
+      const snapResponse = await fetchWithTransientRetry(
+        resolveApiUrl('/api/admin/migration/snapshot'),
+        {
+          headers: authHeaders(token),
+          cache: 'no-store',
+        },
+        { retryOnTransient: true }
+      );
       const snapshot = await parseResponse<{
         plan: FilteredMigrationPlan;
         sourceFound: { localCmsFile: boolean; localMediaFile: boolean };
@@ -463,12 +554,13 @@ export async function deleteCmsEntityRecord(
   id: string
 ): Promise<void> {
   try {
-    const response = await fetch(
+    const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/${entityType}/${encodeURIComponent(id)}`),
       {
         method: 'DELETE',
         headers: authHeaders(token),
-      }
+      },
+      { retryOnTransient: false }
     );
     await parseResponse(response);
   } catch (error) {
@@ -486,7 +578,7 @@ export async function reviewDemoSubmission(
   params: { id: string; reviewStatus: DemoReviewStatus; reviewerNotes?: string }
 ): Promise<void> {
   try {
-    const response = await fetch(
+    const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/demos/${encodeURIComponent(params.id)}`),
       {
         method: 'PATCH',
@@ -498,7 +590,8 @@ export async function reviewDemoSubmission(
           reviewStatus: params.reviewStatus,
           reviewerNotes: params.reviewerNotes,
         }),
-      }
+      },
+      { retryOnTransient: false }
     );
     await parseResponse(response);
   } catch (error) {
@@ -516,7 +609,7 @@ export async function updateTicketOrderRecord(
   params: { id: string; status: TicketOrderStatus; internalNotes?: string }
 ): Promise<void> {
   try {
-    const response = await fetch(
+    const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/tickets/${encodeURIComponent(params.id)}`),
       {
         method: 'PATCH',
@@ -528,7 +621,8 @@ export async function updateTicketOrderRecord(
           status: params.status,
           internalNotes: params.internalNotes,
         }),
-      }
+      },
+      { retryOnTransient: false }
     );
     await parseResponse(response);
   } catch (error) {
@@ -553,7 +647,7 @@ export async function updatePaymentTransactionRecord(
   }
 ): Promise<void> {
   try {
-    const response = await fetch(
+    const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/payments/${encodeURIComponent(params.id)}`),
       {
         method: 'PATCH',
@@ -568,7 +662,8 @@ export async function updatePaymentTransactionRecord(
           refundReason: params.refundReason,
           refundNotes: params.refundNotes,
         }),
-      }
+      },
+      { retryOnTransient: false }
     );
     await parseResponse(response);
   } catch (error) {
@@ -586,14 +681,18 @@ export async function saveAdminAccount(
   params: { uid: string; email: string; displayName: string; role: AdminRole; active: boolean }
 ): Promise<void> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/admins'), {
-      method: 'POST',
-      headers: {
-        ...authHeaders(token),
-        'Content-Type': 'application/json',
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/admins'),
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(params),
       },
-      body: JSON.stringify(params),
-    });
+      { retryOnTransient: false }
+    );
     await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
@@ -611,10 +710,14 @@ export async function removeAdminAccount(
   uid: string
 ): Promise<void> {
   try {
-    const response = await fetch(resolveApiUrl(`/api/admin/admins/${encodeURIComponent(uid)}`), {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    });
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl(`/api/admin/admins/${encodeURIComponent(uid)}`),
+      {
+        method: 'DELETE',
+        headers: authHeaders(token),
+      },
+      { retryOnTransient: false }
+    );
     await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
@@ -631,10 +734,14 @@ export async function bootstrapSuperAdminAccount(
   _actor: ClientAdminActor
 ): Promise<{ status: 'created' | 'already_exists'; uid: string; email: string }> {
   try {
-    const response = await fetch(resolveApiUrl('/api/admin/bootstrap-super-admin'), {
-      method: 'POST',
-      headers: authHeaders(token),
-    });
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/bootstrap-super-admin'),
+      {
+        method: 'POST',
+        headers: authHeaders(token),
+      },
+      { retryOnTransient: false }
+    );
     return await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {

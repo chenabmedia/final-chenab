@@ -362,6 +362,276 @@ export function validateAndSanitizeMediaPatchItem(
   return { ok: true, item: sanitized };
 }
 
+export function validateAndSanitizeRelease(
+  r: unknown,
+  options: { allowLocalDevUrls: boolean },
+  label = 'release'
+): { ok: true; release: CmsRelease } | { ok: false; error: string } {
+  if (!isPlainObject(r)) {
+    return { ok: false, error: `${label} must be an object.` };
+  }
+  const unexpectedRel = findUnexpectedKey(r, RELEASE_KEYS);
+  if (unexpectedRel) {
+    return { ok: false, error: `Unexpected field "${unexpectedRel}" in ${label}.` };
+  }
+  if (
+    typeof r.id !== 'string' ||
+    !DOC_ID_RE.test(r.id) ||
+    !isStringWithin(r.catalogNumber, 1, 40) ||
+    !isStringWithin(r.title, 1, 160) ||
+    !isStringWithin(r.artistName, 1, 120) ||
+    !isStringWithin(r.artistSlug, 1, 128) ||
+    typeof r.releaseType !== 'string' ||
+    !VALID_RELEASE_TYPES.has(r.releaseType as ReleaseType) ||
+    !isStringWithin(r.releaseDate, 1, 40) ||
+    !(typeof r.streamingUrl === 'string' && (r.streamingUrl === '' || isStrictHttpsUrl(r.streamingUrl))) ||
+    !isStringWithin(r.streamingLabel, 1, 80) ||
+    (r.coverImage !== undefined &&
+      !isSafeMediaImageUrl(r.coverImage, true, options.allowLocalDevUrls)) ||
+    (r.coverMediaId !== undefined && !isStringWithin(r.coverMediaId, 0, 128)) ||
+    (r.artworkPlate !== undefined &&
+      (typeof r.artworkPlate !== 'string' || !VALID_ARTWORK_PLATES.has(r.artworkPlate))) ||
+    !isStringWithin(r.notes, 0, 2000) ||
+    (r.credits !== undefined && !isStringWithin(r.credits, 0, 1000)) ||
+    (r.publishStatus !== undefined &&
+      !VALID_PUBLISH_STATUSES.has(r.publishStatus as PublishStatus)) ||
+    (r.sortOrder !== undefined && !isFiniteNumberBetween(r.sortOrder, 0, 10000)) ||
+    (r.isSamplePlaceholder !== undefined && typeof r.isSamplePlaceholder !== 'boolean')
+  ) {
+    return { ok: false, error: `Invalid or unsafe fields in ${label}.` };
+  }
+  if (!Array.isArray(r.tracks) || r.tracks.length > 40) {
+    return { ok: false, error: `${label}.tracks must be an array of at most 40 entries.` };
+  }
+  const tracks: ReleaseTrack[] = [];
+  for (const track of r.tracks) {
+    if (!isPlainObject(track)) {
+      return { ok: false, error: `Invalid track entry in ${label}.` };
+    }
+    const unexpectedTrack = findUnexpectedKey(track, TRACK_KEYS);
+    if (unexpectedTrack) {
+      return { ok: false, error: `Unexpected field "${unexpectedTrack}" in ${label}.tracks.` };
+    }
+    if (
+      (track.number !== undefined && !isStringWithin(track.number, 0, 20)) ||
+      !isStringWithin(track.title, 1, 160) ||
+      !isStringWithin(track.duration, 1, 20)
+    ) {
+      return { ok: false, error: `Invalid track field values in ${label}.` };
+    }
+    tracks.push({
+      number: typeof track.number === 'string' ? track.number : '',
+      title: track.title,
+      duration: track.duration,
+    });
+  }
+
+  return {
+    ok: true,
+    release: {
+      id: r.id,
+      catalogNumber: r.catalogNumber,
+      title: r.title,
+      artistName: r.artistName,
+      artistSlug: r.artistSlug,
+      releaseType: r.releaseType as ReleaseType,
+      releaseDate: r.releaseDate,
+      streamingUrl: r.streamingUrl.trim(),
+      streamingLabel: r.streamingLabel,
+      ...(typeof r.coverImage === 'string' ? { coverImage: r.coverImage.trim() } : {}),
+      ...(typeof r.coverMediaId === 'string' ? { coverMediaId: r.coverMediaId } : {}),
+      ...(typeof r.artworkPlate === 'string'
+        ? { artworkPlate: r.artworkPlate as CmsRelease['artworkPlate'] }
+        : {}),
+      notes: r.notes,
+      ...(typeof r.credits === 'string' ? { credits: r.credits } : {}),
+      tracks,
+      ...(r.publishStatus ? { publishStatus: r.publishStatus as PublishStatus } : {}),
+      ...(r.sortOrder !== undefined ? { sortOrder: r.sortOrder } : {}),
+      ...(typeof r.isSamplePlaceholder === 'boolean'
+        ? { isSamplePlaceholder: r.isSamplePlaceholder }
+        : {}),
+    },
+  };
+}
+
+export function validateAndSanitizeArtist(
+  a: unknown,
+  options: { allowLocalDevUrls: boolean },
+  label = 'artist'
+): { ok: true; artist: CmsArtist } | { ok: false; error: string } {
+  if (!isPlainObject(a)) {
+    return { ok: false, error: `${label} must be an object.` };
+  }
+  const unexpectedArt = findUnexpectedKey(a, ARTIST_KEYS);
+  if (unexpectedArt) {
+    return { ok: false, error: `Unexpected field "${unexpectedArt}" in ${label}.` };
+  }
+  if (
+    typeof a.id !== 'string' ||
+    !DOC_ID_RE.test(a.id) ||
+    !isStringWithin(a.slug, 1, 128) ||
+    !isStringWithin(a.name, 1, 120) ||
+    !isStringWithin(a.discipline, 1, 120) ||
+    !isStringWithin(a.origin, 1, 120) ||
+    !isStringWithin(a.bio, 1, 2000) ||
+    (a.portraitImage !== undefined &&
+      !isSafeMediaImageUrl(a.portraitImage, true, options.allowLocalDevUrls)) ||
+    (a.portraitMediaId !== undefined && !isStringWithin(a.portraitMediaId, 0, 128)) ||
+    (a.portraitPlate !== undefined &&
+      (typeof a.portraitPlate !== 'string' || !VALID_PORTRAIT_PLATES.has(a.portraitPlate))) ||
+    (a.publishStatus !== undefined &&
+      !VALID_PUBLISH_STATUSES.has(a.publishStatus as PublishStatus)) ||
+    (a.sortOrder !== undefined && !isFiniteNumberBetween(a.sortOrder, 0, 10000)) ||
+    (a.isSamplePlaceholder !== undefined && typeof a.isSamplePlaceholder !== 'boolean')
+  ) {
+    return { ok: false, error: `Invalid or unsafe fields in ${label}.` };
+  }
+
+  const socialLinks: CmsArtist['socialLinks'] = {};
+  if (a.socialLinks !== undefined) {
+    if (!isPlainObject(a.socialLinks)) {
+      return { ok: false, error: `${label}.socialLinks must be an object.` };
+    }
+    const unexpectedSocial = findUnexpectedKey(a.socialLinks, SOCIAL_LINK_KEYS);
+    if (unexpectedSocial) {
+      return {
+        ok: false,
+        error: `Unexpected field "${unexpectedSocial}" in ${label}.socialLinks.`,
+      };
+    }
+    for (const platform of ['instagram', 'spotify', 'youtube'] as const) {
+      const link = a.socialLinks[platform];
+      if (link !== undefined) {
+        if (typeof link !== 'string' || (link !== '' && !isStrictHttpsUrl(link))) {
+          return {
+            ok: false,
+            error: `${label}.socialLinks.${platform} must be a valid https:// URL.`,
+          };
+        }
+        if (link !== '') socialLinks[platform] = link.trim();
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    artist: {
+      id: a.id,
+      slug: a.slug,
+      name: a.name,
+      discipline: a.discipline,
+      origin: a.origin,
+      bio: a.bio,
+      ...(typeof a.portraitImage === 'string' ? { portraitImage: a.portraitImage.trim() } : {}),
+      ...(typeof a.portraitMediaId === 'string' ? { portraitMediaId: a.portraitMediaId } : {}),
+      ...(typeof a.portraitPlate === 'string'
+        ? { portraitPlate: a.portraitPlate as CmsArtist['portraitPlate'] }
+        : {}),
+      socialLinks,
+      ...(a.publishStatus ? { publishStatus: a.publishStatus as PublishStatus } : {}),
+      ...(a.sortOrder !== undefined ? { sortOrder: a.sortOrder } : {}),
+      ...(typeof a.isSamplePlaceholder === 'boolean'
+        ? { isSamplePlaceholder: a.isSamplePlaceholder }
+        : {}),
+    },
+  };
+}
+
+export function validateAndSanitizeEvent(
+  e: unknown,
+  options: { allowLocalDevUrls: boolean },
+  label = 'event'
+): { ok: true; event: CmsEvent } | { ok: false; error: string } {
+  if (!isPlainObject(e)) {
+    return { ok: false, error: `${label} must be an object.` };
+  }
+  const unexpectedEv = findUnexpectedKey(e, EVENT_KEYS);
+  if (unexpectedEv) {
+    return { ok: false, error: `Unexpected field "${unexpectedEv}" in ${label}.` };
+  }
+  if (
+    typeof e.id !== 'string' ||
+    !DOC_ID_RE.test(e.id) ||
+    !isStringWithin(e.slug, 1, 128) ||
+    !isStringWithin(e.title, 1, 180) ||
+    !isStringWithin(e.date, 1, 80) ||
+    !isStringWithin(e.time, 1, 80) ||
+    !isStringWithin(e.venue, 1, 160) ||
+    !isStringWithin(e.city, 1, 120) ||
+    typeof e.status !== 'string' ||
+    !VALID_EVENT_STATUSES.has(e.status) ||
+    (e.posterImage !== undefined &&
+      !isSafeMediaImageUrl(e.posterImage, true, options.allowLocalDevUrls)) ||
+    (e.posterMediaId !== undefined && !isStringWithin(e.posterMediaId, 0, 128)) ||
+    !isStringWithin(e.description, 1, 2000) ||
+    !isSafeNavPathOrHttps(e.ticketPath) ||
+    !isStringWithin(e.lineupNote, 0, 500) ||
+    (e.publishStatus !== undefined &&
+      !VALID_PUBLISH_STATUSES.has(e.publishStatus as PublishStatus)) ||
+    (e.sortOrder !== undefined && !isFiniteNumberBetween(e.sortOrder, 0, 10000)) ||
+    (e.isSamplePlaceholder !== undefined && typeof e.isSamplePlaceholder !== 'boolean')
+  ) {
+    return { ok: false, error: `Invalid or unsafe fields in ${label}.` };
+  }
+
+  return {
+    ok: true,
+    event: {
+      id: e.id,
+      slug: e.slug,
+      title: e.title,
+      date: e.date,
+      time: e.time,
+      venue: e.venue,
+      city: e.city,
+      status: e.status as EventStatus,
+      ...(typeof e.posterImage === 'string' ? { posterImage: e.posterImage.trim() } : {}),
+      ...(typeof e.posterMediaId === 'string' ? { posterMediaId: e.posterMediaId } : {}),
+      description: e.description,
+      ticketPath: e.ticketPath,
+      lineupNote: e.lineupNote,
+      ...(e.publishStatus ? { publishStatus: e.publishStatus as PublishStatus } : {}),
+      ...(e.sortOrder !== undefined ? { sortOrder: e.sortOrder } : {}),
+      ...(typeof e.isSamplePlaceholder === 'boolean'
+        ? { isSamplePlaceholder: e.isSamplePlaceholder }
+        : {}),
+    },
+  };
+}
+
+export function validateAndSanitizeCmsEntity(
+  entityType: 'releases' | 'artists' | 'events',
+  rawEntity: unknown,
+  targetId: string,
+  options: { allowLocalDevUrls: boolean }
+):
+  | { ok: true; entity: CmsRelease | CmsArtist | CmsEvent }
+  | { ok: false; error: string } {
+  if (entityType === 'releases') {
+    const res = validateAndSanitizeRelease(rawEntity, options, 'release');
+    if (!res.ok) return res;
+    if (res.release.id !== targetId) {
+      return { ok: false, error: 'Release ID mismatch in entity payload.' };
+    }
+    return { ok: true, entity: res.release };
+  }
+  if (entityType === 'artists') {
+    const res = validateAndSanitizeArtist(rawEntity, options, 'artist');
+    if (!res.ok) return res;
+    if (res.artist.id !== targetId) {
+      return { ok: false, error: 'Artist ID mismatch in entity payload.' };
+    }
+    return { ok: true, entity: res.artist };
+  }
+  const res = validateAndSanitizeEvent(rawEntity, options, 'event');
+  if (!res.ok) return res;
+  if (res.event.id !== targetId) {
+    return { ok: false, error: 'Event ID mismatch in entity payload.' };
+  }
+  return { ok: true, entity: res.event };
+}
+
 export function validateAndSanitizeCmsPayload(
   rawCms: unknown,
   options: { allowLocalDevUrls: boolean }
@@ -551,90 +821,11 @@ export function validateAndSanitizeCmsPayload(
   }
   const releases: CmsRelease[] = [];
   for (let i = 0; i < rawCms.releases.length; i += 1) {
-    const r = rawCms.releases[i];
-    if (!isPlainObject(r)) {
-      return { ok: false, error: `releases[${i}] must be an object.` };
+    const relRes = validateAndSanitizeRelease(rawCms.releases[i], options, `releases[${i}]`);
+    if (!relRes.ok) {
+      return relRes;
     }
-    const unexpectedRel = findUnexpectedKey(r, RELEASE_KEYS);
-    if (unexpectedRel) {
-      return { ok: false, error: `Unexpected field "${unexpectedRel}" in releases[${i}].` };
-    }
-    if (
-      typeof r.id !== 'string' ||
-      !DOC_ID_RE.test(r.id) ||
-      !isStringWithin(r.catalogNumber, 1, 40) ||
-      !isStringWithin(r.title, 1, 160) ||
-      !isStringWithin(r.artistName, 1, 120) ||
-      !isStringWithin(r.artistSlug, 1, 128) ||
-      typeof r.releaseType !== 'string' ||
-      !VALID_RELEASE_TYPES.has(r.releaseType as ReleaseType) ||
-      !isStringWithin(r.releaseDate, 1, 40) ||
-      !(typeof r.streamingUrl === 'string' && (r.streamingUrl === '' || isStrictHttpsUrl(r.streamingUrl))) ||
-      !isStringWithin(r.streamingLabel, 1, 80) ||
-      (r.coverImage !== undefined &&
-        !isSafeMediaImageUrl(r.coverImage, true, options.allowLocalDevUrls)) ||
-      (r.coverMediaId !== undefined && !isStringWithin(r.coverMediaId, 0, 128)) ||
-      (r.artworkPlate !== undefined &&
-        (typeof r.artworkPlate !== 'string' || !VALID_ARTWORK_PLATES.has(r.artworkPlate))) ||
-      !isStringWithin(r.notes, 0, 2000) ||
-      (r.credits !== undefined && !isStringWithin(r.credits, 0, 1000)) ||
-      (r.publishStatus !== undefined &&
-        !VALID_PUBLISH_STATUSES.has(r.publishStatus as PublishStatus)) ||
-      (r.sortOrder !== undefined && !isFiniteNumberBetween(r.sortOrder, 0, 10000)) ||
-      (r.isSamplePlaceholder !== undefined && typeof r.isSamplePlaceholder !== 'boolean')
-    ) {
-      return { ok: false, error: `Invalid or unsafe fields in releases[${i}].` };
-    }
-    if (!Array.isArray(r.tracks) || r.tracks.length > 40) {
-      return { ok: false, error: `releases[${i}].tracks must be an array of at most 40 entries.` };
-    }
-    const tracks: ReleaseTrack[] = [];
-    for (const track of r.tracks) {
-      if (!isPlainObject(track)) {
-        return { ok: false, error: `Invalid track entry in releases[${i}].` };
-      }
-      const unexpectedTrack = findUnexpectedKey(track, TRACK_KEYS);
-      if (unexpectedTrack) {
-        return { ok: false, error: `Unexpected field "${unexpectedTrack}" in releases[${i}].tracks.` };
-      }
-      if (
-        (track.number !== undefined && !isStringWithin(track.number, 0, 20)) ||
-        !isStringWithin(track.title, 1, 160) ||
-        !isStringWithin(track.duration, 1, 20)
-      ) {
-        return { ok: false, error: `Invalid track field values in releases[${i}].` };
-      }
-      tracks.push({
-        number: typeof track.number === 'string' ? track.number : '',
-        title: track.title,
-        duration: track.duration,
-      });
-    }
-
-    releases.push({
-      id: r.id,
-      catalogNumber: r.catalogNumber,
-      title: r.title,
-      artistName: r.artistName,
-      artistSlug: r.artistSlug,
-      releaseType: r.releaseType as ReleaseType,
-      releaseDate: r.releaseDate,
-      streamingUrl: r.streamingUrl.trim(),
-      streamingLabel: r.streamingLabel,
-      ...(typeof r.coverImage === 'string' ? { coverImage: r.coverImage.trim() } : {}),
-      ...(typeof r.coverMediaId === 'string' ? { coverMediaId: r.coverMediaId } : {}),
-      ...(typeof r.artworkPlate === 'string'
-        ? { artworkPlate: r.artworkPlate as CmsRelease['artworkPlate'] }
-        : {}),
-      notes: r.notes,
-      ...(typeof r.credits === 'string' ? { credits: r.credits } : {}),
-      tracks,
-      ...(r.publishStatus ? { publishStatus: r.publishStatus as PublishStatus } : {}),
-      ...(r.sortOrder !== undefined ? { sortOrder: r.sortOrder } : {}),
-      ...(typeof r.isSamplePlaceholder === 'boolean'
-        ? { isSamplePlaceholder: r.isSamplePlaceholder }
-        : {}),
-    });
+    releases.push(relRes.release);
   }
 
   // artists
@@ -643,80 +834,11 @@ export function validateAndSanitizeCmsPayload(
   }
   const artists: CmsArtist[] = [];
   for (let i = 0; i < rawCms.artists.length; i += 1) {
-    const a = rawCms.artists[i];
-    if (!isPlainObject(a)) {
-      return { ok: false, error: `artists[${i}] must be an object.` };
+    const artRes = validateAndSanitizeArtist(rawCms.artists[i], options, `artists[${i}]`);
+    if (!artRes.ok) {
+      return artRes;
     }
-    const unexpectedArt = findUnexpectedKey(a, ARTIST_KEYS);
-    if (unexpectedArt) {
-      return { ok: false, error: `Unexpected field "${unexpectedArt}" in artists[${i}].` };
-    }
-    if (
-      typeof a.id !== 'string' ||
-      !DOC_ID_RE.test(a.id) ||
-      !isStringWithin(a.slug, 1, 128) ||
-      !isStringWithin(a.name, 1, 120) ||
-      !isStringWithin(a.discipline, 1, 120) ||
-      !isStringWithin(a.origin, 1, 120) ||
-      !isStringWithin(a.bio, 1, 2000) ||
-      (a.portraitImage !== undefined &&
-        !isSafeMediaImageUrl(a.portraitImage, true, options.allowLocalDevUrls)) ||
-      (a.portraitMediaId !== undefined && !isStringWithin(a.portraitMediaId, 0, 128)) ||
-      (a.portraitPlate !== undefined &&
-        (typeof a.portraitPlate !== 'string' || !VALID_PORTRAIT_PLATES.has(a.portraitPlate))) ||
-      (a.publishStatus !== undefined &&
-        !VALID_PUBLISH_STATUSES.has(a.publishStatus as PublishStatus)) ||
-      (a.sortOrder !== undefined && !isFiniteNumberBetween(a.sortOrder, 0, 10000)) ||
-      (a.isSamplePlaceholder !== undefined && typeof a.isSamplePlaceholder !== 'boolean')
-    ) {
-      return { ok: false, error: `Invalid or unsafe fields in artists[${i}].` };
-    }
-
-    const socialLinks: CmsArtist['socialLinks'] = {};
-    if (a.socialLinks !== undefined) {
-      if (!isPlainObject(a.socialLinks)) {
-        return { ok: false, error: `artists[${i}].socialLinks must be an object.` };
-      }
-      const unexpectedSocial = findUnexpectedKey(a.socialLinks, SOCIAL_LINK_KEYS);
-      if (unexpectedSocial) {
-        return {
-          ok: false,
-          error: `Unexpected field "${unexpectedSocial}" in artists[${i}].socialLinks.`,
-        };
-      }
-      for (const platform of ['instagram', 'spotify', 'youtube'] as const) {
-        const link = a.socialLinks[platform];
-        if (link !== undefined) {
-          if (typeof link !== 'string' || (link !== '' && !isStrictHttpsUrl(link))) {
-            return {
-              ok: false,
-              error: `artists[${i}].socialLinks.${platform} must be a valid https:// URL.`,
-            };
-          }
-          if (link !== '') socialLinks[platform] = link.trim();
-        }
-      }
-    }
-
-    artists.push({
-      id: a.id,
-      slug: a.slug,
-      name: a.name,
-      discipline: a.discipline,
-      origin: a.origin,
-      bio: a.bio,
-      ...(typeof a.portraitImage === 'string' ? { portraitImage: a.portraitImage.trim() } : {}),
-      ...(typeof a.portraitMediaId === 'string' ? { portraitMediaId: a.portraitMediaId } : {}),
-      ...(typeof a.portraitPlate === 'string'
-        ? { portraitPlate: a.portraitPlate as CmsArtist['portraitPlate'] }
-        : {}),
-      socialLinks,
-      ...(a.publishStatus ? { publishStatus: a.publishStatus as PublishStatus } : {}),
-      ...(a.sortOrder !== undefined ? { sortOrder: a.sortOrder } : {}),
-      ...(typeof a.isSamplePlaceholder === 'boolean'
-        ? { isSamplePlaceholder: a.isSamplePlaceholder }
-        : {}),
-    });
+    artists.push(artRes.artist);
   }
 
   // events
@@ -725,59 +847,11 @@ export function validateAndSanitizeCmsPayload(
   }
   const events: CmsEvent[] = [];
   for (let i = 0; i < rawCms.events.length; i += 1) {
-    const e = rawCms.events[i];
-    if (!isPlainObject(e)) {
-      return { ok: false, error: `events[${i}] must be an object.` };
+    const evRes = validateAndSanitizeEvent(rawCms.events[i], options, `events[${i}]`);
+    if (!evRes.ok) {
+      return evRes;
     }
-    const unexpectedEv = findUnexpectedKey(e, EVENT_KEYS);
-    if (unexpectedEv) {
-      return { ok: false, error: `Unexpected field "${unexpectedEv}" in events[${i}].` };
-    }
-    if (
-      typeof e.id !== 'string' ||
-      !DOC_ID_RE.test(e.id) ||
-      !isStringWithin(e.slug, 1, 128) ||
-      !isStringWithin(e.title, 1, 180) ||
-      !isStringWithin(e.date, 1, 80) ||
-      !isStringWithin(e.time, 1, 80) ||
-      !isStringWithin(e.venue, 1, 160) ||
-      !isStringWithin(e.city, 1, 120) ||
-      typeof e.status !== 'string' ||
-      !VALID_EVENT_STATUSES.has(e.status) ||
-      (e.posterImage !== undefined &&
-        !isSafeMediaImageUrl(e.posterImage, true, options.allowLocalDevUrls)) ||
-      (e.posterMediaId !== undefined && !isStringWithin(e.posterMediaId, 0, 128)) ||
-      !isStringWithin(e.description, 1, 2000) ||
-      !isSafeNavPathOrHttps(e.ticketPath) ||
-      !isStringWithin(e.lineupNote, 0, 500) ||
-      (e.publishStatus !== undefined &&
-        !VALID_PUBLISH_STATUSES.has(e.publishStatus as PublishStatus)) ||
-      (e.sortOrder !== undefined && !isFiniteNumberBetween(e.sortOrder, 0, 10000)) ||
-      (e.isSamplePlaceholder !== undefined && typeof e.isSamplePlaceholder !== 'boolean')
-    ) {
-      return { ok: false, error: `Invalid or unsafe fields in events[${i}].` };
-    }
-
-    events.push({
-      id: e.id,
-      slug: e.slug,
-      title: e.title,
-      date: e.date,
-      time: e.time,
-      venue: e.venue,
-      city: e.city,
-      status: e.status as EventStatus,
-      ...(typeof e.posterImage === 'string' ? { posterImage: e.posterImage.trim() } : {}),
-      ...(typeof e.posterMediaId === 'string' ? { posterMediaId: e.posterMediaId } : {}),
-      description: e.description,
-      ticketPath: e.ticketPath,
-      lineupNote: e.lineupNote,
-      ...(e.publishStatus ? { publishStatus: e.publishStatus as PublishStatus } : {}),
-      ...(e.sortOrder !== undefined ? { sortOrder: e.sortOrder } : {}),
-      ...(typeof e.isSamplePlaceholder === 'boolean'
-        ? { isSamplePlaceholder: e.isSamplePlaceholder }
-        : {}),
-    });
+    events.push(evRes.event);
   }
 
   // Optional homepageContent

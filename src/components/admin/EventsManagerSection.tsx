@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
-import { deleteCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
+import { deleteCmsEntityRecord, saveCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
+import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type { EventStatus, TicketCategory } from '../../types/domain';
 import type { CmsEvent, CmsState, CmsTicketedEvent, MediaItem, PublishStatus } from '../../types/media';
@@ -12,6 +13,10 @@ interface EventsManagerSectionProps {
   cms: CmsState;
   mediaItems: MediaItem[];
   onDraftSaved: (nextCms: CmsState) => void;
+  onEntitySaved?: (
+    nextCms: CmsState,
+    meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
+  ) => void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
@@ -54,6 +59,7 @@ export function EventsManagerSection({
   cms,
   mediaItems,
   onDraftSaved,
+  onEntitySaved,
   onLibraryChanged,
 }: EventsManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
@@ -86,6 +92,12 @@ export function EventsManagerSection({
     );
   }, [cms.events, search]);
 
+  const actionConfig = getEntityPublishActionConfig({
+    entityKind: 'event',
+    selectedStatus: eventForm?.publishStatus,
+    canManageLifecycle,
+  });
+
   const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!eventForm) return;
@@ -99,15 +111,25 @@ export function EventsManagerSection({
       return;
     }
 
+    const rawSlug =
+      eventForm.slug.trim() ||
+      eventForm.title
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+    const cleanSlug = rawSlug || eventForm.id;
+
+    const existingIndex = cms.events.findIndex((ev) => ev.id === eventForm.id);
+    const previousEvent = existingIndex >= 0 ? cms.events[existingIndex] : undefined;
+    const sortOrder =
+      existingIndex >= 0
+        ? (previousEvent?.sortOrder ?? existingIndex)
+        : cms.events.length;
+
     const normalized: CmsEvent = {
       ...eventForm,
-      slug:
-        eventForm.slug.trim() ||
-        eventForm.title
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, ''),
+      slug: cleanSlug,
       title: eventForm.title.trim(),
       date: eventForm.date.trim(),
       time: eventForm.time.trim() || 'TBA',
@@ -116,19 +138,9 @@ export function EventsManagerSection({
       description: eventForm.description.trim(),
       ticketPath: eventForm.ticketPath.trim() || '/ticket',
       lineupNote: eventForm.lineupNote.trim(),
+      publishStatus: actionConfig.effectiveRequestedStatus,
+      sortOrder,
       isSamplePlaceholder: false,
-    };
-
-    const exists = cms.events.some((ev) => ev.id === normalized.id);
-    const nextEvents = exists
-      ? cms.events.map((ev) => (ev.id === normalized.id ? normalized : ev))
-      : [...cms.events, normalized];
-
-    const nextCms: CmsState = {
-      ...cms,
-      events: nextEvents,
-      updatedBy: actor.email,
-      updatedAt: new Date().toISOString(),
     };
 
     setSaving(true);
@@ -137,11 +149,42 @@ export function EventsManagerSection({
     try {
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
-      await saveDraftCms(token, actor, nextCms);
-      onDraftSaved(nextCms);
+      const saved = await saveCmsEntityRecord(token, actor, {
+        entityType: 'events',
+        entity: normalized,
+        sortOrder,
+        mode: actionConfig.mode,
+      });
+
+      const persistedEvent: CmsEvent = {
+        ...normalized,
+        publishStatus: saved.publishStatus,
+      };
+      const nextCms = upsertEntityInCmsState(cms, 'events', persistedEvent, actor.email);
+      const refreshPublic =
+        actionConfig.mode === 'publish' ||
+        previousEvent?.publishStatus === 'published' ||
+        saved.publishStatus === 'published';
+
+      if (onEntitySaved) {
+        onEntitySaved(nextCms, {
+          entityLabel: `event "${persistedEvent.title}"`,
+          publishStatus: saved.publishStatus,
+          refreshPublic,
+        });
+      } else {
+        onDraftSaved(nextCms);
+      }
+
       setIsNew(false);
-      setEventForm(normalized);
-      setNotice(`Saved event "${normalized.title}" to Firestore draft.`);
+      setEventForm(persistedEvent);
+      setNotice(
+        saved.publishStatus === 'published'
+          ? `Published event "${persistedEvent.title}" live.`
+          : saved.publishStatus === 'archived'
+            ? `Archived event "${persistedEvent.title}".`
+            : `Saved event "${persistedEvent.title}" to Firestore draft.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save event.');
     } finally {
@@ -154,18 +197,27 @@ export function EventsManagerSection({
     setDeleting(true);
     setError(null);
     try {
-      const existsInCms = cms.events.some((ev) => ev.id === eventForm.id);
-      if (existsInCms) {
+      const existing = cms.events.find((ev) => ev.id === eventForm.id);
+      if (existing) {
         const token = await getToken();
         if (!token) throw new Error('Administrator session expired. Please sign in again.');
         await deleteCmsEntityRecord(token, actor, 'events', eventForm.id);
         const remaining = cms.events.filter((ev) => ev.id !== eventForm.id);
-        onDraftSaved({
+        const nextCms: CmsState = {
           ...cms,
           events: remaining,
           updatedBy: actor.email,
           updatedAt: new Date().toISOString(),
-        });
+        };
+        if (onEntitySaved) {
+          onEntitySaved(nextCms, {
+            entityLabel: `event "${existing.title}"`,
+            publishStatus: 'archived',
+            refreshPublic: existing.publishStatus === 'published',
+          });
+        } else {
+          onDraftSaved(nextCms);
+        }
         setEventForm(remaining[0] ?? null);
         setSelectedId(remaining[0]?.id ?? null);
       } else {
@@ -628,13 +680,14 @@ export function EventsManagerSection({
                     }}
                   />
 
-                  <div className="flex items-center justify-end border-t border-[#202020] pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#202020] pt-5">
+                    <p className="font-mono text-[11px] text-[#777777]">{actionConfig.helperText}</p>
                     <button
                       type="submit"
                       disabled={saving}
                       className="inline-flex min-h-[42px] items-center bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
                     >
-                      {saving ? 'Saving Draft...' : 'Save Event to Draft'}
+                      {saving ? actionConfig.savingLabel : actionConfig.idleLabel}
                     </button>
                   </div>
                 </form>

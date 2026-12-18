@@ -34,6 +34,7 @@ import {
   validateAdminAccountMutation,
 } from '../lib/adminRbac';
 import type { FilteredMigrationPlan } from '../lib/migrationFilter';
+import { createEmptyPublishedCmsState } from '../lib/cmsEmptyState';
 import {
   AdminValidationError,
   MediaForbiddenError,
@@ -564,21 +565,33 @@ export async function appendAuditLogAdminSdk(params: {
  * Reads ONLY published content from Firestore for public website visitors.
  * Draft/unpublished documents are strictly excluded.
  */
-export async function readPublishedCmsFromAdminSdk(): Promise<CmsState | null> {
-  const [siteSnap, releasesSnap, artistsSnap, eventsSnap] = await Promise.all([
-    adminDb.collection('sitePages').doc('published').get(),
-    adminDb.collection('releases').where('publishStatus', '==', 'published').limit(100).get(),
-    adminDb.collection('artists').where('publishStatus', '==', 'published').limit(100).get(),
-    adminDb.collection('events').where('publishStatus', '==', 'published').limit(100).get(),
-  ]);
-
-  if (!siteSnap.exists) {
+export async function readPublishedCmsFromAdminSdk(options?: {
+  credentialStatus?: AdminSdkCredentialStatus;
+  dbClient?: Pick<Firestore, 'collection'>;
+}): Promise<CmsState | null> {
+  const effectiveCredStatus = options?.credentialStatus ?? adminSdkCredentialStatus;
+  if (!effectiveCredStatus.valid) {
     return null;
   }
 
-  const site = siteSnap.data() as Record<string, unknown>;
-  if (site.publishStatus !== 'published') {
-    return null;
+  const dbClient = options?.dbClient ?? adminDb;
+  let siteSnap: FirebaseFirestore.DocumentSnapshot;
+  let releasesSnap: FirebaseFirestore.QuerySnapshot;
+  let artistsSnap: FirebaseFirestore.QuerySnapshot;
+  let eventsSnap: FirebaseFirestore.QuerySnapshot;
+  try {
+    [siteSnap, releasesSnap, artistsSnap, eventsSnap] = await Promise.all([
+      dbClient.collection('sitePages').doc('published').get(),
+      dbClient.collection('releases').where('publishStatus', '==', 'published').limit(100).get(),
+      dbClient.collection('artists').where('publishStatus', '==', 'published').limit(100).get(),
+      dbClient.collection('events').where('publishStatus', '==', 'published').limit(100).get(),
+    ]);
+  } catch (error) {
+    if (isPermissionDeniedError(error) || isAdminSdkInfraError(error)) {
+      logServerError('published-cms-read', error);
+      return null;
+    }
+    throw error;
   }
 
   const releases = releasesSnap.docs
@@ -611,23 +624,44 @@ export async function readPublishedCmsFromAdminSdk(): Promise<CmsState | null> {
     })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
+  if (siteSnap.exists) {
+    const site = siteSnap.data() as Record<string, unknown>;
+    if (site.publishStatus === 'published') {
+      return {
+        homepageHero: site.homepageHero as CmsState['homepageHero'],
+        aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+        promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
+        ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+        ...(site.homepageContent
+          ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
+          : {}),
+        ...(site.aboutContent
+          ? { aboutContent: site.aboutContent as CmsState['aboutContent'] }
+          : {}),
+        ...(site.siteSettings
+          ? { siteSettings: site.siteSettings as CmsState['siteSettings'] }
+          : {}),
+        releases,
+        artists,
+        events,
+        publishStatus: 'published',
+        publishedAt: serializeTimestamp(site.publishedAt),
+        updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
+        updatedAt: serializeTimestamp(site.updatedAt),
+      };
+    }
+  }
+
+  if (releases.length === 0 && artists.length === 0 && events.length === 0) {
+    return null;
+  }
+
   return {
-    homepageHero: site.homepageHero as CmsState['homepageHero'],
-    aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
-    promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
-    ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
-    ...(site.homepageContent
-      ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
-      : {}),
-    ...(site.aboutContent ? { aboutContent: site.aboutContent as CmsState['aboutContent'] } : {}),
-    ...(site.siteSettings ? { siteSettings: site.siteSettings as CmsState['siteSettings'] } : {}),
+    ...createEmptyPublishedCmsState(),
     releases,
     artists,
     events,
     publishStatus: 'published',
-    publishedAt: serializeTimestamp(site.publishedAt),
-    updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
-    updatedAt: serializeTimestamp(site.updatedAt),
   };
 }
 
@@ -783,9 +817,35 @@ export async function readAdminWorkspaceFromAdminSdk(
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
     : [];
 
+  const publishedReleases = allReleases.filter((r) => r.publishStatus === 'published');
+  const publishedArtists = allArtists.filter((a) => a.publishStatus === 'published');
+  const publishedEvents = allEvents.filter((e) => e.publishStatus === 'published');
+
+  const fallbackDraftCms: CmsState | null =
+    allReleases.length > 0 || allArtists.length > 0 || allEvents.length > 0
+      ? {
+          ...createEmptyPublishedCmsState(),
+          publishStatus: 'draft',
+          releases: allReleases,
+          artists: allArtists,
+          events: allEvents,
+        }
+      : null;
+
+  const fallbackPublishedCms: CmsState | null =
+    publishedReleases.length > 0 || publishedArtists.length > 0 || publishedEvents.length > 0
+      ? {
+          ...createEmptyPublishedCmsState(),
+          publishStatus: 'published',
+          releases: publishedReleases,
+          artists: publishedArtists,
+          events: publishedEvents,
+        }
+      : null;
+
   return {
-    draftCms: mapSiteDoc(draftSnap, false) ?? mapSiteDoc(publishedSnap, false),
-    publishedCms: mapSiteDoc(publishedSnap, true),
+    draftCms: mapSiteDoc(draftSnap, false) ?? mapSiteDoc(publishedSnap, false) ?? fallbackDraftCms,
+    publishedCms: mapSiteDoc(publishedSnap, true) ?? fallbackPublishedCms,
     mediaItems,
     demoSubmissions,
     ticketOrders,
@@ -1321,6 +1381,84 @@ export async function saveCmsViaAdminSdk(params: {
   );
 
   await batch.commit();
+}
+
+export async function saveCmsEntityAdminSdk<
+  T extends 'releases' | 'artists' | 'events',
+>(params: {
+  entityType: T;
+  entity: T extends 'releases' ? CmsRelease : T extends 'artists' ? CmsArtist : CmsEvent;
+  sortOrder?: number;
+  mode: 'draft' | 'publish';
+  actor: VerifiedAdminActor;
+  dbClient?: Pick<Firestore, 'collection' | 'runTransaction'>;
+}): Promise<{ publishStatus: PublishStatus }> {
+  if (params.mode === 'publish' && params.actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to publish live CMS content.');
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  let nextPublishStatus: PublishStatus = 'draft';
+
+  await dbClient.runTransaction(async (tx) => {
+    const ref = dbClient.collection(params.entityType).doc(params.entity.id);
+    const snap = await tx.get(ref);
+    const prev = snap.exists ? (snap.data() as Record<string, unknown>) : undefined;
+
+    nextPublishStatus = resolveEntityPublishStatus({
+      mode: params.mode,
+      requestedStatus: params.entity.publishStatus,
+      existingStatus: prev?.publishStatus,
+      actorRole: params.actor.role,
+    });
+
+    const resolvedSortOrder =
+      typeof params.sortOrder === 'number' && Number.isFinite(params.sortOrder)
+        ? params.sortOrder
+        : typeof params.entity.sortOrder === 'number' && Number.isFinite(params.entity.sortOrder)
+          ? params.entity.sortOrder
+          : typeof prev?.sortOrder === 'number' && Number.isFinite(prev.sortOrder)
+            ? prev.sortOrder
+            : 0;
+
+    tx.set(
+      ref,
+      stripUndefined({
+        ...params.entity,
+        publishStatus: nextPublishStatus,
+        sortOrder: resolvedSortOrder,
+        updatedBy: params.actor.email,
+        createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
+
+    const singular = params.entityType.slice(0, -1) as 'release' | 'artist' | 'event';
+    const actionVerb =
+      nextPublishStatus === 'published'
+        ? 'publish'
+        : nextPublishStatus === 'archived'
+          ? 'archive'
+          : 'save_draft';
+    const entityRecord = params.entity as { title?: string; name?: string };
+    const label = entityRecord.title || entityRecord.name || params.entity.id;
+
+    tx.create(
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: `${singular}.${actionVerb}`,
+        resourceType: params.entityType,
+        resourceId: params.entity.id,
+        actor: params.actor,
+        summary:
+          nextPublishStatus === 'published'
+            ? `Published ${singular} "${label}" (${params.entity.id})`
+            : `Saved ${singular} "${label}" (${params.entity.id}) with status ${nextPublishStatus}`,
+      })
+    );
+  });
+
+  return { publishStatus: nextPublishStatus };
 }
 
 export async function deleteCmsEntityAdminSdk(params: {

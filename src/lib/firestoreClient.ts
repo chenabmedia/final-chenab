@@ -45,8 +45,13 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
+import { createEmptyPublishedCmsState } from './cmsEmptyState';
 import {
   findSamplePlaceholderIdsInCms,
+  isSampleArtist,
+  isSampleEvent,
+  isSampleImageReference,
+  isSampleRelease,
   type FilteredMigrationPlan,
 } from './migrationFilter';
 
@@ -177,15 +182,6 @@ export async function fetchPublishedCmsFromFirestore(): Promise<CmsState | null>
       getDocs(query(collection(db, 'events'), where('publishStatus', '==', 'published'), limit(50))),
     ]);
 
-    if (!siteSnap.exists()) {
-      return null;
-    }
-
-    const site = siteSnap.data() as Record<string, unknown>;
-    if (site.publishStatus !== 'published') {
-      return null;
-    }
-
     const releases = releasesSnap.docs
       .map((d) => ({ ...(d.data() as unknown as CmsRelease), id: d.id }))
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
@@ -198,23 +194,44 @@ export async function fetchPublishedCmsFromFirestore(): Promise<CmsState | null>
       .map((d) => ({ ...(d.data() as unknown as CmsEvent), id: d.id }))
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
+    if (siteSnap.exists()) {
+      const site = siteSnap.data() as Record<string, unknown>;
+      if (site.publishStatus === 'published') {
+        return {
+          homepageHero: site.homepageHero as CmsState['homepageHero'],
+          aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+          promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
+          ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+          ...(site.homepageContent
+            ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
+            : {}),
+          ...(site.aboutContent
+            ? { aboutContent: site.aboutContent as CmsState['aboutContent'] }
+            : {}),
+          ...(site.siteSettings
+            ? { siteSettings: site.siteSettings as CmsState['siteSettings'] }
+            : {}),
+          releases,
+          artists,
+          events,
+          publishStatus: 'published',
+          publishedAt: serializeTimestamp(site.publishedAt),
+          updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
+          updatedAt: serializeTimestamp(site.updatedAt),
+        };
+      }
+    }
+
+    if (releases.length === 0 && artists.length === 0 && events.length === 0) {
+      return null;
+    }
+
     return {
-      homepageHero: site.homepageHero as CmsState['homepageHero'],
-      aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
-      promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
-      ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
-      ...(site.homepageContent
-        ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
-        : {}),
-      ...(site.aboutContent ? { aboutContent: site.aboutContent as CmsState['aboutContent'] } : {}),
-      ...(site.siteSettings ? { siteSettings: site.siteSettings as CmsState['siteSettings'] } : {}),
+      ...createEmptyPublishedCmsState(),
       releases,
       artists,
       events,
       publishStatus: 'published',
-      publishedAt: serializeTimestamp(site.publishedAt),
-      updatedBy: typeof site.updatedBy === 'string' ? site.updatedBy : undefined,
-      updatedAt: serializeTimestamp(site.updatedAt),
     };
   } catch (error) {
     console.warn('Public Firestore published read skipped:', error);
@@ -443,9 +460,35 @@ export async function fetchAdminWorkspaceClient(): Promise<{
       })
       .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
+    const publishedReleases = allReleases.filter((r) => r.publishStatus === 'published');
+    const publishedArtists = allArtists.filter((a) => a.publishStatus === 'published');
+    const publishedEvents = allEvents.filter((e) => e.publishStatus === 'published');
+
+    const fallbackDraftCms: CmsState | null =
+      allReleases.length > 0 || allArtists.length > 0 || allEvents.length > 0
+        ? {
+            ...createEmptyPublishedCmsState(),
+            publishStatus: 'draft',
+            releases: allReleases,
+            artists: allArtists,
+            events: allEvents,
+          }
+        : null;
+
+    const fallbackPublishedCms: CmsState | null =
+      publishedReleases.length > 0 || publishedArtists.length > 0 || publishedEvents.length > 0
+        ? {
+            ...createEmptyPublishedCmsState(),
+            publishStatus: 'published',
+            releases: publishedReleases,
+            artists: publishedArtists,
+            events: publishedEvents,
+          }
+        : null;
+
     return {
-      draftCms: buildSite(draftSnap, false) ?? buildSite(publishedSnap, false),
-      publishedCms: buildSite(publishedSnap, true),
+      draftCms: buildSite(draftSnap, false) ?? buildSite(publishedSnap, false) ?? fallbackDraftCms,
+      publishedCms: buildSite(publishedSnap, true) ?? fallbackPublishedCms,
       mediaItems,
       demoSubmissions,
       ticketOrders,
@@ -632,6 +675,174 @@ export async function saveCmsClient(params: {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `sitePages/${mode === 'publish' ? 'published' : 'draft'}`);
+  }
+}
+
+export async function saveCmsEntityClient(params: {
+  entityType: 'releases' | 'artists' | 'events';
+  entity: CmsRelease | CmsArtist | CmsEvent;
+  sortOrder?: number;
+  mode: 'draft' | 'publish';
+  actor: ClientAdminActor;
+}): Promise<{ publishStatus: PublishStatus }> {
+  const { entityType, entity, mode, actor } = params;
+  if (mode === 'publish' && actor.role === 'editor') {
+    throw new Error('Editors are not permitted to publish live CMS content.');
+  }
+  if (mode === 'publish') {
+    const isSample =
+      entityType === 'artists'
+        ? isSampleArtist(entity as CmsArtist) ||
+          isSampleImageReference(
+            (entity as CmsArtist).portraitMediaId,
+            (entity as CmsArtist).portraitImage
+          )
+        : entityType === 'releases'
+          ? isSampleRelease(entity as CmsRelease) ||
+            isSampleImageReference(
+              (entity as CmsRelease).coverMediaId,
+              (entity as CmsRelease).coverImage
+            )
+          : isSampleEvent(entity as CmsEvent) ||
+            isSampleImageReference(
+              (entity as CmsEvent).posterMediaId,
+              (entity as CmsEvent).posterImage
+            );
+    if (isSample) {
+      throw new Error(
+        'Cannot publish placeholder or sample records. Replace sample details and artwork before publishing.'
+      );
+    }
+  }
+
+  const targetPath = `${entityType}/${entity.id}`;
+  const firestore = requireDb(OperationType.WRITE, targetPath);
+  try {
+    const ref = doc(firestore, entityType, entity.id);
+    const existingSnap = await getDoc(ref);
+    const prev = existingSnap.exists() ? existingSnap.data() : undefined;
+
+    const nextPublishStatus = resolveEntityPublishStatusClient({
+      mode,
+      requestedStatus: entity.publishStatus,
+      existingStatus: prev?.publishStatus,
+      actorRole: actor.role,
+    });
+
+    const resolvedSortOrder =
+      typeof params.sortOrder === 'number' && Number.isFinite(params.sortOrder)
+        ? params.sortOrder
+        : typeof entity.sortOrder === 'number' && Number.isFinite(entity.sortOrder)
+          ? entity.sortOrder
+          : typeof prev?.sortOrder === 'number' && Number.isFinite(prev.sortOrder)
+            ? prev.sortOrder
+            : 0;
+
+    let payload: Record<string, unknown>;
+    if (entityType === 'releases') {
+      const release = entity as CmsRelease;
+      payload = stripUndefined({
+        id: release.id,
+        catalogNumber: release.catalogNumber,
+        title: release.title,
+        artistName: release.artistName,
+        artistSlug: release.artistSlug,
+        releaseType: release.releaseType,
+        releaseDate: release.releaseDate,
+        streamingUrl: release.streamingUrl,
+        streamingLabel: release.streamingLabel,
+        coverImage: release.coverImage,
+        coverMediaId: release.coverMediaId,
+        artworkPlate: release.artworkPlate,
+        notes: release.notes,
+        credits: release.credits,
+        tracks: release.tracks,
+        publishStatus: nextPublishStatus,
+        sortOrder: resolvedSortOrder,
+        isSamplePlaceholder: release.isSamplePlaceholder,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (entityType === 'artists') {
+      const artist = entity as CmsArtist;
+      payload = stripUndefined({
+        id: artist.id,
+        slug: artist.slug,
+        name: artist.name,
+        discipline: artist.discipline,
+        origin: artist.origin,
+        bio: artist.bio,
+        portraitImage: artist.portraitImage,
+        portraitMediaId: artist.portraitMediaId,
+        portraitPlate: artist.portraitPlate,
+        socialLinks: artist.socialLinks,
+        publishStatus: nextPublishStatus,
+        sortOrder: resolvedSortOrder,
+        isSamplePlaceholder: artist.isSamplePlaceholder,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const ev = entity as CmsEvent;
+      payload = stripUndefined({
+        id: ev.id,
+        slug: ev.slug,
+        title: ev.title,
+        date: ev.date,
+        time: ev.time,
+        venue: ev.venue,
+        city: ev.city,
+        status: ev.status,
+        posterImage: ev.posterImage,
+        posterMediaId: ev.posterMediaId,
+        description: ev.description,
+        ticketPath: ev.ticketPath,
+        lineupNote: ev.lineupNote,
+        publishStatus: nextPublishStatus,
+        sortOrder: resolvedSortOrder,
+        isSamplePlaceholder: ev.isSamplePlaceholder,
+        updatedBy: actor.email,
+        createdAt: prev?.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const batch = writeBatch(firestore);
+    batch.set(ref, payload);
+
+    const singular = entityType.slice(0, -1);
+    const actionVerb =
+      nextPublishStatus === 'published'
+        ? 'publish'
+        : nextPublishStatus === 'archived'
+          ? 'archive'
+          : 'save_draft';
+    const label =
+      (entity as { title?: string; name?: string }).title ||
+      (entity as { title?: string; name?: string }).name ||
+      entity.id;
+
+    const auditId = generateClientAuditLogId();
+    batch.set(
+      doc(firestore, 'auditLogs', auditId),
+      buildClientAuditLogPayload({
+        action: `${singular}.${actionVerb}`,
+        resourceType: entityType,
+        resourceId: entity.id,
+        actor,
+        summary:
+          nextPublishStatus === 'published'
+            ? `Published ${singular} "${label}" (${entity.id})`
+            : `Saved ${singular} "${label}" (${entity.id}) with status ${nextPublishStatus}`,
+      })
+    );
+
+    await batch.commit();
+    return { publishStatus: nextPublishStatus };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, targetPath);
   }
 }
 

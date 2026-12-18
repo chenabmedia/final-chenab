@@ -25,9 +25,17 @@ const CmsContext = createContext<CmsContextValue>({
   setCmsDirect: () => {},
 });
 
-export function CmsProvider({ children }: { children: React.ReactNode }) {
+const PUBLISHED_API_TIMEOUT_MS = 6000;
+
+export function CmsProvider({
+  children,
+  deferFetch = false,
+}: {
+  children: React.ReactNode;
+  deferFetch?: boolean;
+}) {
   const [cms, setCms] = useState<CmsState>(() => createEmptyPublishedCmsState());
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!deferFetch);
   const [source, setSource] = useState<'firestore' | 'empty'>('empty');
 
   const refreshCms = useCallback(async () => {
@@ -43,14 +51,23 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
       // 2. Optional Express published fallback only when an explicit API origin (or dev proxy) is configured
       const publishedApiUrl = tryResolveApiUrl('/api/cms/published');
       if (publishedApiUrl) {
-        const response = await fetch(publishedApiUrl, { cache: 'no-store' });
-        if (response.ok) {
-          const payload = (await response.json()) as { cms?: CmsState | null };
-          if (payload.cms) {
-            setCms(sanitizePublishedCmsForPublic(payload.cms));
-            setSource('firestore');
-            return;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), PUBLISHED_API_TIMEOUT_MS);
+        try {
+          const response = await fetch(publishedApiUrl, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const payload = (await response.json()) as { cms?: CmsState | null };
+            if (payload.cms) {
+              setCms(sanitizePublishedCmsForPublic(payload.cms));
+              setSource('firestore');
+              return;
+            }
           }
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
 
@@ -65,8 +82,12 @@ export function CmsProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (deferFetch) {
+      setLoading(false);
+      return;
+    }
     void refreshCms();
-  }, [refreshCms]);
+  }, [deferFetch, refreshCms]);
 
   const setCmsDirect = useCallback((next: CmsState) => {
     setCms(sanitizePublishedCmsForPublic(next));

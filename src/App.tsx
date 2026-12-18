@@ -62,40 +62,9 @@ function RouteView() {
     isAdminSubdomain() || pathname === '/admin' || pathname.startsWith('/admin/');
   usePageMeta(isAdminRoute ? '/admin' : pathname);
 
-  if (isAdminRoute) {
-    return <AdminPortalPage />;
-  }
-
-  const renderPage = () => {
-    switch (pathname) {
-      case '/':
-        return <HomePage />;
-      case '/music':
-        return <MusicPage />;
-      case '/artists':
-        return <ArtistsPage />;
-      case '/about':
-        return <AboutPage />;
-      case '/events':
-        return <EventsPage />;
-      case '/submit-demo':
-        return <SubmitDemoPage />;
-      case '/contact':
-        return <ContactPage />;
-      case '/privacy':
-        return <PrivacyPage />;
-      case '/terms':
-        return <TermsPage />;
-      case '/refund-policy':
-        return <RefundPolicyPage />;
-      case '/ticket':
-        return <TicketPage />;
-      default:
-        return <NotFoundPage />;
-    }
-  };
-
-  return (
+  const content = isAdminRoute ? (
+    <AdminPortalPage />
+  ) : (
     <div className="flex min-h-screen flex-col bg-[#0A0A0A] text-[#F5F5F5]">
       <a
         href="#main-content"
@@ -105,11 +74,40 @@ function RouteView() {
       </a>
       <Navbar />
       <main id="main-content" className="flex-1">
-        {renderPage()}
+        {(() => {
+          switch (pathname) {
+            case '/':
+              return <HomePage />;
+            case '/music':
+              return <MusicPage />;
+            case '/artists':
+              return <ArtistsPage />;
+            case '/about':
+              return <AboutPage />;
+            case '/events':
+              return <EventsPage />;
+            case '/submit-demo':
+              return <SubmitDemoPage />;
+            case '/contact':
+              return <ContactPage />;
+            case '/privacy':
+              return <PrivacyPage />;
+            case '/terms':
+              return <TermsPage />;
+            case '/refund-policy':
+              return <RefundPolicyPage />;
+            case '/ticket':
+              return <TicketPage />;
+            default:
+              return <NotFoundPage />;
+          }
+        })()}
       </main>
       <Footer />
     </div>
   );
+
+  return <CmsProvider deferFetch={isAdminRoute}>{content}</CmsProvider>;
 }
 
 export default function App() {
@@ -124,11 +122,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <FirebaseAuthProvider>
-        <CmsProvider>
-          <RouterProvider>
-            <RouteView />
-          </RouterProvider>
-        </CmsProvider>
+        <RouterProvider>
+          <RouteView />
+        </RouterProvider>
       </FirebaseAuthProvider>
     </ErrorBoundary>
   );

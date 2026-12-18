@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
-import { deleteCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
+import { deleteCmsEntityRecord, saveCmsEntityRecord } from '../../lib/adminApi';
+import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type { CmsArtist, CmsState, MediaItem, PublishStatus } from '../../types/media';
 import { CmsImageField } from './CmsImageField';
@@ -11,6 +12,10 @@ interface ArtistsManagerSectionProps {
   cms: CmsState;
   mediaItems: MediaItem[];
   onDraftSaved: (nextCms: CmsState) => void;
+  onEntitySaved?: (
+    nextCms: CmsState,
+    meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
+  ) => void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
@@ -38,6 +43,7 @@ export function ArtistsManagerSection({
   cms,
   mediaItems,
   onDraftSaved,
+  onEntitySaved,
   onLibraryChanged,
 }: ArtistsManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
@@ -99,6 +105,12 @@ export function ArtistsManagerSection({
     setError(null);
   };
 
+  const actionConfig = getEntityPublishActionConfig({
+    entityKind: 'artist',
+    selectedStatus: draftForm?.publishStatus,
+    canManageLifecycle,
+  });
+
   const handleSaveArtist = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!draftForm) return;
@@ -107,13 +119,14 @@ export function ArtistsManagerSection({
       return;
     }
 
-    const cleanSlug =
+    const rawSlug =
       draftForm.slug.trim() ||
       draftForm.name
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '');
+    const cleanSlug = rawSlug || draftForm.id;
 
     const socialLinks: CmsArtist['socialLinks'] = {};
     if (draftForm.socialLinks.instagram?.trim()) {
@@ -126,6 +139,13 @@ export function ArtistsManagerSection({
       socialLinks.youtube = draftForm.socialLinks.youtube.trim();
     }
 
+    const existingIndex = cms.artists.findIndex((a) => a.id === draftForm.id);
+    const previousArtist = existingIndex >= 0 ? cms.artists[existingIndex] : undefined;
+    const sortOrder =
+      existingIndex >= 0
+        ? (previousArtist?.sortOrder ?? existingIndex)
+        : cms.artists.length;
+
     const normalizedArtist: CmsArtist = {
       ...draftForm,
       slug: cleanSlug,
@@ -134,19 +154,9 @@ export function ArtistsManagerSection({
       origin: draftForm.origin.trim() || 'Jammu & Kashmir',
       bio: draftForm.bio.trim(),
       socialLinks,
+      publishStatus: actionConfig.effectiveRequestedStatus,
+      sortOrder,
       isSamplePlaceholder: false,
-    };
-
-    const exists = cms.artists.some((a) => a.id === normalizedArtist.id);
-    const nextArtists = exists
-      ? cms.artists.map((a) => (a.id === normalizedArtist.id ? normalizedArtist : a))
-      : [...cms.artists, normalizedArtist];
-
-    const nextCms: CmsState = {
-      ...cms,
-      artists: nextArtists,
-      updatedBy: actor.email,
-      updatedAt: new Date().toISOString(),
     };
 
     setSaving(true);
@@ -155,11 +165,42 @@ export function ArtistsManagerSection({
     try {
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
-      await saveDraftCms(token, actor, nextCms);
-      onDraftSaved(nextCms);
+      const saved = await saveCmsEntityRecord(token, actor, {
+        entityType: 'artists',
+        entity: normalizedArtist,
+        sortOrder,
+        mode: actionConfig.mode,
+      });
+
+      const persistedArtist: CmsArtist = {
+        ...normalizedArtist,
+        publishStatus: saved.publishStatus,
+      };
+      const nextCms = upsertEntityInCmsState(cms, 'artists', persistedArtist, actor.email);
+      const refreshPublic =
+        actionConfig.mode === 'publish' ||
+        previousArtist?.publishStatus === 'published' ||
+        saved.publishStatus === 'published';
+
+      if (onEntitySaved) {
+        onEntitySaved(nextCms, {
+          entityLabel: `artist "${persistedArtist.name}"`,
+          publishStatus: saved.publishStatus,
+          refreshPublic,
+        });
+      } else {
+        onDraftSaved(nextCms);
+      }
+
       setIsNew(false);
-      setDraftForm(normalizedArtist);
-      setNotice(`Saved "${normalizedArtist.name}" to Firestore draft.`);
+      setDraftForm(persistedArtist);
+      setNotice(
+        saved.publishStatus === 'published'
+          ? `Published "${persistedArtist.name}" live.`
+          : saved.publishStatus === 'archived'
+            ? `Archived "${persistedArtist.name}".`
+            : `Saved "${persistedArtist.name}" to Firestore draft.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save artist.');
     } finally {
@@ -172,18 +213,27 @@ export function ArtistsManagerSection({
     setDeleting(true);
     setError(null);
     try {
-      const existsInCms = cms.artists.some((a) => a.id === draftForm.id);
-      if (existsInCms) {
+      const existing = cms.artists.find((a) => a.id === draftForm.id);
+      if (existing) {
         const token = await getToken();
         if (!token) throw new Error('Administrator session expired. Please sign in again.');
         await deleteCmsEntityRecord(token, actor, 'artists', draftForm.id);
         const remaining = cms.artists.filter((a) => a.id !== draftForm.id);
-        onDraftSaved({
+        const nextCms: CmsState = {
           ...cms,
           artists: remaining,
           updatedBy: actor.email,
           updatedAt: new Date().toISOString(),
-        });
+        };
+        if (onEntitySaved) {
+          onEntitySaved(nextCms, {
+            entityLabel: `artist "${existing.name}"`,
+            publishStatus: 'archived',
+            refreshPublic: existing.publishStatus === 'published',
+          });
+        } else {
+          onDraftSaved(nextCms);
+        }
         setDraftForm(remaining[0] ?? null);
         setSelectedId(remaining[0]?.id ?? null);
       } else {
@@ -581,15 +631,13 @@ export function ArtistsManagerSection({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#202020] pt-5">
-                <p className="font-mono text-[11px] text-[#777777]">
-                  Saves to Firestore draft. Click Publish Live in the top bar to publish.
-                </p>
+                <p className="font-mono text-[11px] text-[#777777]">{actionConfig.helperText}</p>
                 <button
                   type="submit"
                   disabled={saving}
                   className="inline-flex min-h-[42px] items-center bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
                 >
-                  {saving ? 'Saving Draft...' : 'Save Artist to Draft'}
+                  {saving ? actionConfig.savingLabel : actionConfig.idleLabel}
                 </button>
               </div>
             </form>

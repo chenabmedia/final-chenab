@@ -56,6 +56,7 @@ import type {
   MigrationDryRunReport,
   MigrationSummary,
   PaymentTransactionRecord,
+  PublishStatus,
   TicketOrderRecord,
 } from '../types/media';
 
@@ -288,6 +289,41 @@ export function AdminPortalPage() {
     setPublishNotice('Saved to Firestore draft. Click Publish Live to update public pages.');
   };
 
+  const handleEntitySaved = (
+    nextCms: CmsState,
+    meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
+  ) => {
+    setDraftCms(nextCms);
+    if (meta.refreshPublic) {
+      setPublishedCms((prev) => ({
+        ...(prev ?? {
+          ...nextCms,
+          releases: [],
+          artists: [],
+          events: [],
+          publishStatus: 'published',
+        }),
+        releases: nextCms.releases.filter((r) => r.publishStatus === 'published'),
+        artists: nextCms.artists.filter((a) => a.publishStatus === 'published'),
+        events: nextCms.events.filter((e) => e.publishStatus === 'published'),
+      }));
+      void loadWorkspace();
+      void refreshCms();
+      setPublishNotice(
+        meta.publishStatus === 'published'
+          ? `Published ${meta.entityLabel} live to Firestore.`
+          : `Updated ${meta.entityLabel} (${meta.publishStatus}) and refreshed live catalogue.`
+      );
+    } else {
+      setHasUnpublishedChanges(true);
+      setPublishNotice(
+        meta.publishStatus === 'archived'
+          ? `Archived ${meta.entityLabel} in Firestore.`
+          : `Saved ${meta.entityLabel} to Firestore draft.`
+      );
+    }
+  };
+
   const handlePublishLive = async () => {
     if (!actor || (actor.role !== 'super_admin' && actor.role !== 'admin')) return;
     setPublishing(true);
@@ -298,7 +334,8 @@ export function AdminPortalPage() {
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
       await publishLiveCms(token, actor, draftCms);
       setHasUnpublishedChanges(false);
-      await Promise.all([refreshCms(), loadWorkspace()]);
+      await loadWorkspace();
+      void refreshCms();
       setPublishNotice(
         'Published live to Firestore. Public pages now reflect the latest changes without rebuilding.'
       );
@@ -343,7 +380,8 @@ export function AdminPortalPage() {
       const summary = await runNonDestructiveMigration(token, actor, true);
       setMigrationSummary(summary);
       setMigrationConfirmed(false);
-      await Promise.all([refreshCms(), loadWorkspace()]);
+      await loadWorkspace();
+      void refreshCms();
       const refreshedReport = await fetchMigrationDryRun(token, actor);
       setDryRunReport(refreshedReport);
     } catch (error) {
@@ -785,6 +823,7 @@ export function AdminPortalPage() {
               cms={draftCms}
               mediaItems={mediaItems}
               onDraftSaved={handleDraftSaved}
+              onEntitySaved={handleEntitySaved}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'artists' ? (
@@ -794,6 +833,7 @@ export function AdminPortalPage() {
               cms={draftCms}
               mediaItems={mediaItems}
               onDraftSaved={handleDraftSaved}
+              onEntitySaved={handleEntitySaved}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'events' ? (
@@ -803,6 +843,7 @@ export function AdminPortalPage() {
               cms={draftCms}
               mediaItems={mediaItems}
               onDraftSaved={handleDraftSaved}
+              onEntitySaved={handleEntitySaved}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'demos' ? (

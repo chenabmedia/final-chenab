@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, Search, Trash2 } from 'lucide-react';
-import { deleteCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
+import { deleteCmsEntityRecord, saveCmsEntityRecord } from '../../lib/adminApi';
+import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type { ReleaseTrack, ReleaseType } from '../../types/domain';
 import type { CmsRelease, CmsState, MediaItem, PublishStatus } from '../../types/media';
@@ -12,6 +13,10 @@ interface ReleasesManagerSectionProps {
   cms: CmsState;
   mediaItems: MediaItem[];
   onDraftSaved: (nextCms: CmsState) => void;
+  onEntitySaved?: (
+    nextCms: CmsState,
+    meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
+  ) => void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
@@ -45,6 +50,7 @@ export function ReleasesManagerSection({
   cms,
   mediaItems,
   onDraftSaved,
+  onEntitySaved,
   onLibraryChanged,
 }: ReleasesManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
@@ -117,6 +123,12 @@ export function ReleasesManagerSection({
     setDraftForm({ ...draftForm, tracks: renumbered });
   };
 
+  const actionConfig = getEntityPublishActionConfig({
+    entityKind: 'release',
+    selectedStatus: draftForm?.publishStatus,
+    canManageLifecycle,
+  });
+
   const handleSaveRelease = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!draftForm) return;
@@ -139,37 +151,37 @@ export function ReleasesManagerSection({
       return;
     }
 
+    const rawArtistSlug =
+      draftForm.artistSlug.trim() ||
+      draftForm.artistName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+    const cleanArtistSlug = rawArtistSlug || 'artist';
+
+    const existingIndex = cms.releases.findIndex((r) => r.id === draftForm.id);
+    const previousRelease = existingIndex >= 0 ? cms.releases[existingIndex] : undefined;
+    const sortOrder =
+      existingIndex >= 0
+        ? (previousRelease?.sortOrder ?? existingIndex)
+        : cms.releases.length;
+
     const normalizedRelease: CmsRelease = {
       ...draftForm,
       catalogNumber: draftForm.catalogNumber.trim(),
       title: draftForm.title.trim(),
       artistName: draftForm.artistName.trim(),
-      artistSlug:
-        draftForm.artistSlug.trim() ||
-        draftForm.artistName
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, ''),
+      artistSlug: cleanArtistSlug,
       releaseDate: draftForm.releaseDate.trim(),
       streamingUrl: draftForm.streamingUrl.trim(),
       streamingLabel: draftForm.streamingLabel.trim() || 'Listen',
       notes: draftForm.notes.trim(),
       credits: draftForm.credits?.trim() || '',
       tracks: cleanedTracks,
+      publishStatus: actionConfig.effectiveRequestedStatus,
+      sortOrder,
       isSamplePlaceholder: false,
-    };
-
-    const exists = cms.releases.some((r) => r.id === normalizedRelease.id);
-    const nextReleases = exists
-      ? cms.releases.map((r) => (r.id === normalizedRelease.id ? normalizedRelease : r))
-      : [...cms.releases, normalizedRelease];
-
-    const nextCms: CmsState = {
-      ...cms,
-      releases: nextReleases,
-      updatedBy: actor.email,
-      updatedAt: new Date().toISOString(),
     };
 
     setSaving(true);
@@ -178,11 +190,42 @@ export function ReleasesManagerSection({
     try {
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
-      await saveDraftCms(token, actor, nextCms);
-      onDraftSaved(nextCms);
+      const saved = await saveCmsEntityRecord(token, actor, {
+        entityType: 'releases',
+        entity: normalizedRelease,
+        sortOrder,
+        mode: actionConfig.mode,
+      });
+
+      const persistedRelease: CmsRelease = {
+        ...normalizedRelease,
+        publishStatus: saved.publishStatus,
+      };
+      const nextCms = upsertEntityInCmsState(cms, 'releases', persistedRelease, actor.email);
+      const refreshPublic =
+        actionConfig.mode === 'publish' ||
+        previousRelease?.publishStatus === 'published' ||
+        saved.publishStatus === 'published';
+
+      if (onEntitySaved) {
+        onEntitySaved(nextCms, {
+          entityLabel: `release "${persistedRelease.title}"`,
+          publishStatus: saved.publishStatus,
+          refreshPublic,
+        });
+      } else {
+        onDraftSaved(nextCms);
+      }
+
       setIsNew(false);
-      setDraftForm(normalizedRelease);
-      setNotice(`Saved "${normalizedRelease.title}" to Firestore draft.`);
+      setDraftForm(persistedRelease);
+      setNotice(
+        saved.publishStatus === 'published'
+          ? `Published "${persistedRelease.title}" live.`
+          : saved.publishStatus === 'archived'
+            ? `Archived "${persistedRelease.title}".`
+            : `Saved "${persistedRelease.title}" to Firestore draft.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save release.');
     } finally {
@@ -195,18 +238,27 @@ export function ReleasesManagerSection({
     setDeleting(true);
     setError(null);
     try {
-      const existsInCms = cms.releases.some((r) => r.id === draftForm.id);
-      if (existsInCms) {
+      const existing = cms.releases.find((r) => r.id === draftForm.id);
+      if (existing) {
         const token = await getToken();
         if (!token) throw new Error('Administrator session expired. Please sign in again.');
         await deleteCmsEntityRecord(token, actor, 'releases', draftForm.id);
         const remaining = cms.releases.filter((r) => r.id !== draftForm.id);
-        onDraftSaved({
+        const nextCms: CmsState = {
           ...cms,
           releases: remaining,
           updatedBy: actor.email,
           updatedAt: new Date().toISOString(),
-        });
+        };
+        if (onEntitySaved) {
+          onEntitySaved(nextCms, {
+            entityLabel: `release "${existing.title}"`,
+            publishStatus: 'archived',
+            refreshPublic: existing.publishStatus === 'published',
+          });
+        } else {
+          onDraftSaved(nextCms);
+        }
         setDraftForm(remaining[0] ?? null);
         setSelectedId(remaining[0]?.id ?? null);
       } else {
@@ -721,15 +773,13 @@ export function ReleasesManagerSection({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#202020] pt-5">
-                <p className="font-mono text-[11px] text-[#777777]">
-                  Saves to Firestore draft. Click Publish Live in the top bar to publish.
-                </p>
+                <p className="font-mono text-[11px] text-[#777777]">{actionConfig.helperText}</p>
                 <button
                   type="submit"
                   disabled={saving}
                   className="inline-flex min-h-[42px] items-center bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
                 >
-                  {saving ? 'Saving Draft...' : 'Save Release to Draft'}
+                  {saving ? actionConfig.savingLabel : actionConfig.idleLabel}
                 </button>
               </div>
             </form>

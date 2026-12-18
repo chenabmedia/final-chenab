@@ -82,16 +82,24 @@ export function sanitizePublishedCmsForPublic(raw: CmsState | null | undefined):
     ),
     releases: (raw.releases ?? []).filter(
       (release) =>
+        release.publishStatus !== 'draft' &&
+        release.publishStatus !== 'archived' &&
         !isSampleRelease(release) &&
         !isSampleImageReference(release.coverMediaId, release.coverImage)
     ),
     artists: (raw.artists ?? []).filter(
       (artist) =>
+        artist.publishStatus !== 'draft' &&
+        artist.publishStatus !== 'archived' &&
         !isSampleArtist(artist) &&
         !isSampleImageReference(artist.portraitMediaId, artist.portraitImage)
     ),
     events: (raw.events ?? []).filter(
-      (ev) => !isSampleEvent(ev) && !isSampleImageReference(ev.posterMediaId, ev.posterImage)
+      (ev) =>
+        ev.publishStatus !== 'draft' &&
+        ev.publishStatus !== 'archived' &&
+        !isSampleEvent(ev) &&
+        !isSampleImageReference(ev.posterMediaId, ev.posterImage)
     ),
     ticketedEvent: ticketedIsSample
       ? { ...EMPTY_TICKETED_EVENT, bookingNotes: [], categories: [] }

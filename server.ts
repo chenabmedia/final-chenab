@@ -23,10 +23,12 @@ import {
   deleteAdminAccountAdminSdk,
   dryRunMigrationAdminSdk,
   getAdminSdkCredentialStatus,
+  isAdminSdkInfraError,
   isPermissionDeniedError,
   migrateRecordsNonDestructiveAdminSdk,
   readAdminWorkspaceFromAdminSdk,
   readPublishedCmsFromAdminSdk,
+  saveCmsEntityAdminSdk,
   saveCmsViaAdminSdk,
   saveMediaItemsToAdminSdk,
   SERVER_FIREBASE_PROJECT_ID,
@@ -39,7 +41,13 @@ import {
   verifyFirebaseAdminToken,
   type VerifiedAdminActor,
 } from './src/server/firebaseAdmin';
-import { findSamplePlaceholderIdsInCms } from './src/lib/migrationFilter';
+import {
+  findSamplePlaceholderIdsInCms,
+  isSampleArtist,
+  isSampleEvent,
+  isSampleImageReference,
+  isSampleRelease,
+} from './src/lib/migrationFilter';
 import {
   deleteRemoteImageKitFile,
   getImageKitServerStatus,
@@ -62,6 +70,7 @@ import {
   UploadGuardError,
 } from './src/server/mediaSecurity';
 import {
+  validateAndSanitizeCmsEntity,
   validateAndSanitizeCmsPayload,
   validateAndSanitizeMediaPatchItem,
 } from './src/server/payloadValidation';
@@ -73,6 +82,9 @@ import {
 import type {
   AdminRole,
   AssociatedEntityType,
+  CmsArtist,
+  CmsEvent,
+  CmsRelease,
   DemoReviewStatus,
   MediaCategory,
   MediaItem,
@@ -327,6 +339,7 @@ export async function createAppServer() {
     createCorsMiddleware({
       isProd,
       extraOriginsEnv: process.env.CORS_ALLOWED_ORIGINS,
+      serviceOriginEnv: process.env.RENDER_EXTERNAL_URL,
     })
   );
 
@@ -434,6 +447,13 @@ export async function createAppServer() {
   // --- Public Published CMS Endpoint (STRICTLY published content only, never drafts) ---
 
   app.get(['/api/cms/published', '/api/cms/content'], async (_req, res) => {
+    if (!getAdminSdkCredentialStatus().valid) {
+      res.status(200).json({
+        cms: null,
+        source: 'client-firestore-required',
+      });
+      return;
+    }
     try {
       const published = await readPublishedCmsFromAdminSdk();
       res.json({
@@ -443,7 +463,10 @@ export async function createAppServer() {
     } catch (error) {
       res.status(200).json({
         cms: null,
-        source: isPermissionDeniedError(error) ? 'client-firestore-required' : 'unavailable',
+        source:
+          isPermissionDeniedError(error) || isAdminSdkInfraError(error)
+            ? 'client-firestore-required'
+            : 'unavailable',
       });
     }
   });
@@ -1074,6 +1097,122 @@ export async function createAppServer() {
           code: 'CMS_PUBLISH_FAILED',
           message: 'Failed to publish CMS changes.',
           context: 'cms-publish',
+          error,
+        });
+      }
+    }
+  );
+
+  app.put(
+    '/api/admin/cms/entities/:entityType/:id',
+    requireFirebaseAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const entityType = req.params.entityType;
+      const id = req.params.id;
+      if (entityType !== 'releases' && entityType !== 'artists' && entityType !== 'events') {
+        res.status(400).json({ error: 'Invalid entity type. Expected releases, artists, or events.' });
+        return;
+      }
+      if (!isValidDocId(id)) {
+        res.status(400).json({ error: `Invalid ${entityType.slice(0, -1)} ID.` });
+        return;
+      }
+
+      const mode = req.body?.mode;
+      if (mode !== 'draft' && mode !== 'publish') {
+        res.status(400).json({ error: 'Invalid save mode. Expected "draft" or "publish".' });
+        return;
+      }
+
+      if (mode === 'publish' && req.adminActor!.role === 'editor') {
+        res.status(403).json({
+          error: 'Editors are not permitted to publish live CMS content.',
+        });
+        return;
+      }
+
+      const rawSortOrder = req.body?.sortOrder;
+      if (
+        rawSortOrder !== undefined &&
+        (typeof rawSortOrder !== 'number' ||
+          !Number.isFinite(rawSortOrder) ||
+          rawSortOrder < 0 ||
+          rawSortOrder > 10000)
+      ) {
+        res.status(400).json({ error: 'Invalid sortOrder value.' });
+        return;
+      }
+
+      const validation = validateAndSanitizeCmsEntity(entityType, req.body?.entity, id, {
+        allowLocalDevUrls: !isProd,
+      });
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      const sanitizedEntity = validation.entity;
+      if (mode === 'publish') {
+        const isSample =
+          entityType === 'artists'
+            ? isSampleArtist(sanitizedEntity as CmsArtist) ||
+              isSampleImageReference(
+                (sanitizedEntity as CmsArtist).portraitMediaId,
+                (sanitizedEntity as CmsArtist).portraitImage
+              )
+            : entityType === 'releases'
+              ? isSampleRelease(sanitizedEntity as CmsRelease) ||
+                isSampleImageReference(
+                  (sanitizedEntity as CmsRelease).coverMediaId,
+                  (sanitizedEntity as CmsRelease).coverImage
+                )
+              : isSampleEvent(sanitizedEntity as CmsEvent) ||
+                isSampleImageReference(
+                  (sanitizedEntity as CmsEvent).posterMediaId,
+                  (sanitizedEntity as CmsEvent).posterImage
+                );
+
+        if (isSample) {
+          res.status(400).json({
+            error:
+              'Cannot publish placeholder or sample records. Replace sample details and artwork before publishing.',
+          });
+          return;
+        }
+      }
+
+      try {
+        const result = await saveCmsEntityAdminSdk({
+          entityType,
+          entity: sanitizedEntity,
+          sortOrder: rawSortOrder,
+          mode,
+          actor: req.adminActor!,
+        });
+        res.json({
+          ok: true,
+          entityType,
+          id,
+          publishStatus: result.publishStatus,
+          firestoreSynced: true,
+        });
+      } catch (error) {
+        if (error instanceof MediaForbiddenError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
+        if (isPermissionDeniedError(error)) {
+          sendAdminSdkIamError(
+            res,
+            'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+          );
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CMS_ENTITY_SAVE_FAILED',
+          message: `Failed to save ${entityType.slice(0, -1)}.`,
+          context: `cms-entity-${entityType}`,
           error,
         });
       }
