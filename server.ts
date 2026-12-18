@@ -1435,9 +1435,15 @@ export async function createAppServer() {
       app.use(vite.middlewares);
     } else {
       const distDir = path.resolve(process.cwd(), 'dist');
+      const indexPath = path.join(distDir, 'index.html');
+      if (!fs.existsSync(indexPath)) {
+        throw new Error(
+          `Production startup failed: missing production build at "${indexPath}". Run "npm run build" before starting the production server.`
+        );
+      }
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+        res.sendFile(indexPath);
       });
     }
   }

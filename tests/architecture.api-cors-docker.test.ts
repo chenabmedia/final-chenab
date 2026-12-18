@@ -120,20 +120,20 @@ test('CORS origin allowlist unit validation rejects wildcards, unknown domains, 
   const prodSet = buildAllowedCorsOriginSet({
     isProd: true,
     extraOriginsEnv:
-      'https://chenab-media-production.web.app, https://chenab-media-production.firebaseapp.com, http://insecure.example.com, *, https://bad.example.com/path',
+      'https://chenab-media-in.web.app, https://chenab-media-in.firebaseapp.com, http://insecure.example.com, *, https://bad.example.com/path',
   });
 
   for (const requiredOrigin of PRODUCTION_ALLOWED_ORIGINS) {
     assert.equal(prodSet.has(requiredOrigin), true);
   }
-  assert.equal(prodSet.has('https://chenab-media-production.web.app'), true);
-  assert.equal(prodSet.has('https://chenab-media-production.firebaseapp.com'), true);
+  assert.equal(prodSet.has('https://chenab-media-in.web.app'), true);
+  assert.equal(prodSet.has('https://chenab-media-in.firebaseapp.com'), true);
   assert.equal(
-    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-production.web.app'),
+    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-in.web.app'),
     true
   );
   assert.equal(
-    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-production.firebaseapp.com'),
+    PRODUCTION_ALLOWED_ORIGINS.includes('https://chenab-media-in.firebaseapp.com'),
     true
   );
   assert.equal(prodSet.has('http://insecure.example.com'), false);
@@ -144,12 +144,12 @@ test('CORS origin allowlist unit validation rejects wildcards, unknown domains, 
   assert.equal(resolveAllowedCorsOrigin('https://www.chenabmedia.in', prodSet), 'https://www.chenabmedia.in');
   assert.equal(resolveAllowedCorsOrigin('https://admin.chenabmedia.in', prodSet), 'https://admin.chenabmedia.in');
   assert.equal(
-    resolveAllowedCorsOrigin('https://chenab-media-production.web.app', prodSet),
-    'https://chenab-media-production.web.app'
+    resolveAllowedCorsOrigin('https://chenab-media-in.web.app', prodSet),
+    'https://chenab-media-in.web.app'
   );
   assert.equal(
-    resolveAllowedCorsOrigin('https://chenab-media-production.firebaseapp.com', prodSet),
-    'https://chenab-media-production.firebaseapp.com'
+    resolveAllowedCorsOrigin('https://chenab-media-in.firebaseapp.com', prodSet),
+    'https://chenab-media-in.firebaseapp.com'
   );
   assert.equal(resolveAllowedCorsOrigin('https://evil.example.com', prodSet), null);
   assert.equal(resolveAllowedCorsOrigin('https://chenabmedia.in.evil.com', prodSet), null);
@@ -199,7 +199,7 @@ test('Express production server enforces CORS allowlist, Firebase Auth, and RBAC
       assert.equal(healthRes.headers.get('access-control-allow-origin'), origin);
       const healthBody = (await healthRes.json()) as Record<string, unknown>;
       assert.equal(healthBody.ok, true);
-      assert.equal(healthBody.projectId, 'chenab-media-production');
+      assert.equal(healthBody.projectId, 'chenab-media-in');
       assert.equal(healthBody.firestoreDatabaseId, '(default)');
     }
 

@@ -21,7 +21,7 @@ import {
   where,
 } from 'firebase/firestore';
 
-const PROJECT_ID = 'chenab-media-production';
+const PROJECT_ID = 'chenab-media-in';
 const OWNER_UID = 'owner-uid-01';
 const OWNER_EMAIL = 'shahtohid722@gmail.com';
 const ADMIN_UID = 'admin-uid-02';

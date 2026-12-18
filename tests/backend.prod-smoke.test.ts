@@ -87,7 +87,7 @@ test('Compiled production backend bundle (dist-server/server.js) starts cleanly 
     assert.equal(healthRes.headers.get('access-control-allow-origin'), 'https://chenabmedia.in');
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.projectId, 'chenab-media-production');
+    assert.equal(healthJson.projectId, 'chenab-media-in');
     assert.equal(healthJson.firestoreDatabaseId, '(default)');
     assert.equal(healthJson.runtimeMode, 'production');
 
@@ -105,7 +105,7 @@ test('Compiled production backend bundle (dist-server/server.js) starts cleanly 
     assert.equal(authRes.status, 200);
     assert.equal(authRes.headers.get('access-control-allow-origin'), 'https://admin.chenabmedia.in');
     const authJson = (await authRes.json()) as Record<string, unknown>;
-    assert.equal(authJson.projectId, 'chenab-media-production');
+    assert.equal(authJson.projectId, 'chenab-media-in');
     assert.equal(authJson.runtimeMode, 'production');
     assert.equal(authJson.clientFallbackAllowed, false);
     assert.equal(authJson.authenticated, false);

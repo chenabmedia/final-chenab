@@ -392,6 +392,7 @@ export async function verifyFirebaseAdminToken(
   }
 
   const email = (decoded.email ?? '').trim().toLowerCase();
+  const isPrimaryOwner = email === getBootstrappedAdminEmail();
   if (!email || decoded.email_verified !== true) {
     return {
       ok: false,
@@ -406,7 +407,6 @@ export async function verifyFirebaseAdminToken(
     email.split('@')[0] ||
     'CHENAB Admin';
 
-  const isPrimaryOwner = email === getBootstrappedAdminEmail();
   const dbClient = options?.dbClient ?? adminDb;
 
   try {

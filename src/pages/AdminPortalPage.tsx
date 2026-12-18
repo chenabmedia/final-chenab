@@ -61,21 +61,59 @@ import type {
 
 type SecuritySubTab = 'admins' | 'audit' | 'system';
 
-const SIDEBAR_ITEMS: Array<{
-  id: AdminModuleTab;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'cms', label: 'Website CMS', icon: Globe },
-  { id: 'releases', label: 'Music', icon: Disc3 },
-  { id: 'artists', label: 'Artists', icon: Users },
-  { id: 'events', label: 'Events', icon: Calendar },
-  { id: 'demos', label: 'Demo Submissions', icon: Inbox },
-  { id: 'media', label: 'Media Library', icon: Images },
-  { id: 'tickets', label: 'Tickets', icon: Ticket },
-  { id: 'payments', label: 'Payments', icon: CreditCard },
-  { id: 'security', label: 'Admin & Security', icon: Shield },
+interface AdminNavGroup {
+  groupLabel: string;
+  items: Array<{
+    id: AdminModuleTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    subTab?: SecuritySubTab;
+  }>;
+}
+
+const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
+  {
+    groupLabel: 'OVERVIEW',
+    items: [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    ],
+  },
+  {
+    groupLabel: 'CATALOGUE',
+    items: [
+      { id: 'releases', label: 'Releases & Music', icon: Disc3 },
+      { id: 'artists', label: 'Artists', icon: Users },
+    ],
+  },
+  {
+    groupLabel: 'OPERATIONS',
+    items: [
+      { id: 'events', label: 'Events & Shows', icon: Calendar },
+      { id: 'tickets', label: 'Ticketing', icon: Ticket },
+      { id: 'payments', label: 'Orders & Payments', icon: CreditCard },
+    ],
+  },
+  {
+    groupLabel: 'ARTIST RELATIONS',
+    items: [
+      { id: 'demos', label: 'Demo Submissions', icon: Inbox },
+    ],
+  },
+  {
+    groupLabel: 'WEBSITE',
+    items: [
+      { id: 'cms', label: 'Website Content', icon: Globe },
+      { id: 'media', label: 'Media Library', icon: Images },
+    ],
+  },
+  {
+    groupLabel: 'SYSTEM',
+    items: [
+      { id: 'security', label: 'Users & Roles', icon: Users, subTab: 'admins' },
+      { id: 'security', label: 'Audit Logs', icon: Shield, subTab: 'audit' },
+      { id: 'security', label: 'System Settings', icon: Database, subTab: 'system' },
+    ],
+  },
 ];
 
 function getPublicSiteHref(): string {
@@ -556,30 +594,40 @@ export function AdminPortalPage() {
             <p className="mt-1.5 font-mono text-[11px] text-[#888888]">admin.chenabmedia.in</p>
           </div>
 
-          <nav className="p-4 space-y-1">
-            {SIDEBAR_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setMobileNavOpen(false);
-                  }}
-                  aria-current={active ? 'page' : undefined}
-                  className={`flex w-full min-h-[42px] items-center gap-3 px-3.5 py-2.5 text-left text-xs font-medium tracking-[0.1em] uppercase transition-colors ${
-                    active
-                      ? 'bg-[#F5F5F5] text-[#0A0A0A]'
-                      : 'text-[#AAAAAA] hover:bg-[#141414] hover:text-[#F5F5F5]'
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
+          <nav className="p-4 space-y-6">
+            {ADMIN_NAV_GROUPS.map((group) => (
+              <div key={group.groupLabel} className="space-y-1">
+                <p className="px-3 pb-1 font-mono text-[10px] tracking-[0.16em] text-[#777777] uppercase">
+                  {group.groupLabel}
+                </p>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id && (!item.subTab || securitySubTab === item.subTab);
+                  return (
+                    <button
+                      key={`${item.id}-${item.subTab ?? 'main'}`}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        if (item.subTab) {
+                          setSecuritySubTab(item.subTab);
+                        }
+                        setMobileNavOpen(false);
+                      }}
+                      aria-current={active ? 'page' : undefined}
+                      className={`flex w-full min-h-[40px] items-center gap-3 px-3.5 py-2 text-left text-xs font-medium tracking-[0.1em] uppercase transition-colors ${
+                        active
+                          ? 'bg-[#F5F5F5] text-[#0A0A0A]'
+                          : 'text-[#AAAAAA] hover:bg-[#141414] hover:text-[#F5F5F5]'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </div>
 

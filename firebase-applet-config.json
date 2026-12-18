@@ -1,9 +1,9 @@
 {
-  "projectId": "chenab-media-production",
+  "projectId": "chenab-media-in",
   "appId": "1:798812181512:web:d068cdab70d56f84522dbd",
-  "authDomain": "chenab-media-production.firebaseapp.com",
+  "authDomain": "chenab-media-in.firebaseapp.com",
   "firestoreDatabaseId": "(default)",
-  "storageBucket": "chenab-media-production.firebasestorage.app",
+  "storageBucket": "chenab-media-in.firebasestorage.app",
   "messagingSenderId": "798812181512",
   "measurementId": "",
   "recaptchaSiteKey": ""

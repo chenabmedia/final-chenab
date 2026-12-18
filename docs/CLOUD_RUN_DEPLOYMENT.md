@@ -4,7 +4,7 @@
 >
 > This document describes a superseded billing-enabled Google Cloud Run deployment targeting the legacy `chenab-media-in` project and named Enterprise database (`ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d`).
 >
-> **Active architecture:** CHENAB Media now targets **`chenab-media-production`** with the standard **`(default)`** Firestore database under a zero-budget split deployment:
+> **Active architecture:** CHENAB Media now targets **`chenab-media-in`** with the standard **`(default)`** Firestore database under a zero-budget split deployment:
 > - **Frontend:** Static SPA on **Firebase Hosting (Spark plan)**
 > - **Backend:** Separately hosted **Express API service** (Node/Docker, compatible with free-tier providers such as Render) connected via `VITE_API_BASE_URL` and explicit origin-allowlisted CORS
 >

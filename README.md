@@ -8,7 +8,7 @@ Design principle: **Less noise. Strong identity. Music first.**
 
 ## Architecture Overview (Zero-Budget Split Production)
 
-- **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS v4 deployed as a static SPA on **Firebase Hosting (Spark plan)** under project **`chenab-media-production`**.
+- **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS v4 deployed as a static SPA on **Firebase Hosting (Spark plan)** under project **`chenab-media-in`**.
 - **Public Data Layer:** Public routes read published content directly from **Cloud Firestore `(default)`** (`src/lib/cmsContext.tsx`) with zero reliance on the Express backend and zero sample/placeholder data rendered publicly.
 - **Admin & Media Backend:** Standalone **Express API service** (`server.ts` -> `dist-server/server.js`) compatible with free-tier Node/Docker hosts (e.g., Render), handling Firebase Auth ID-token verification, RBAC (`super_admin` / `admin` / `editor`), ImageKit uploads, CMS publishing, and migration workflows.
 - **API Routing & CORS:**
@@ -42,8 +42,8 @@ Design principle: **Less noise. Strong identity. Music first.**
 ```text
 ├── index.html                        # Entry HTML, SEO defaults, JSON-LD, Google Fonts
 ├── firebase.json                     # Firebase Hosting (static dist/ SPA) + Firestore rules/indexes
-├── .firebaserc                       # Default Firebase project: chenab-media-production
-├── firebase-applet-config.json       # Non-secret client config for chenab-media-production
+├── .firebaserc                       # Default Firebase project: chenab-media-in
+├── firebase-applet-config.json       # Non-secret client config for chenab-media-in
 ├── firestore.rules                   # Public read (published only) & strict admin RBAC rules
 ├── server.ts                         # Express API server (dev Vite middleware + production API/static)
 ├── Dockerfile                        # Multi-stage Node 22 container for standalone Express host
@@ -62,7 +62,7 @@ Design principle: **Less noise. Strong identity. Music first.**
     │   ├── apiUrl.ts                 # Central API URL resolver (dev relative vs prod VITE_API_BASE_URL)
     │   ├── adminApi.ts               # Authenticated Express API client
     │   ├── cmsContext.tsx            # Direct Firestore public CMS reader (optional dev/API fallback)
-    │   ├── firebase.ts               # Firebase client SDK init (chenab-media-production, (default) DB)
+    │   ├── firebase.ts               # Firebase client SDK init (chenab-media-in, (default) DB)
     │   └── adminRbac.ts              # Shared RBAC & anti-lockout validation rules
     ├── server/
     │   ├── corsConfig.ts             # Strict origin-allowlisted CORS middleware
@@ -91,7 +91,7 @@ cp .env.example .env.local
 Required client variable in `.env.local`:
 
 ```bash
-VITE_FIREBASE_API_KEY="<your-chenab-media-production-web-api-key>"
+VITE_FIREBASE_API_KEY="<your-chenab-media-in-web-api-key>"
 ```
 
 3. Start the local dev server on port `3000`:
@@ -115,5 +115,5 @@ npx tsx --test src/lib/adminRbac.test.ts src/lib/mediaUtils.test.ts src/lib/vali
 See **`docs/IMAGEKIT_BACKEND_SETUP.md`** for the complete production checklist covering:
 
 1. Building the Firebase Hosting SPA (`VITE_FIREBASE_API_KEY` + `VITE_API_BASE_URL` + `npm run build:client`).
-2. Deploying `hosting` and `firestore:rules` to `chenab-media-production` via Firebase CLI.
+2. Deploying `hosting` and `firestore:rules` to `chenab-media-in` via Firebase CLI.
 3. Building and running the standalone Express backend (`Dockerfile` with `--build-arg VITE_FIREBASE_API_KEY=...` or `npm run build:server && npm start`), configuring ImageKit secrets, and connecting `CORS_ALLOWED_ORIGINS`.

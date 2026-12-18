@@ -12,17 +12,17 @@ const firebaserc = JSON.parse(
   fs.readFileSync(path.resolve(process.cwd(), '.firebaserc'), 'utf8')
 ) as { projects?: { default?: string } };
 
-test('firebase-applet-config.json and .firebaserc target chenab-media-production with (default) DB and no embedded API key', () => {
-  assert.equal(appletConfig.projectId, 'chenab-media-production');
-  assert.equal(appletConfig.authDomain, 'chenab-media-production.firebaseapp.com');
-  assert.equal(appletConfig.storageBucket, 'chenab-media-production.firebasestorage.app');
+test('firebase-applet-config.json and .firebaserc target chenab-media-in with (default) DB and no embedded API key', () => {
+  assert.equal(appletConfig.projectId, 'chenab-media-in');
+  assert.equal(appletConfig.authDomain, 'chenab-media-in.firebaseapp.com');
+  assert.equal(appletConfig.storageBucket, 'chenab-media-in.firebasestorage.app');
   assert.equal(appletConfig.messagingSenderId, '798812181512');
   assert.equal(appletConfig.appId, '1:798812181512:web:d068cdab70d56f84522dbd');
   assert.equal(appletConfig.firestoreDatabaseId, '(default)');
   assert.equal('apiKey' in appletConfig, false);
   assert.equal('oAuthClientId' in appletConfig, false);
   assert.equal(JSON.stringify(appletConfig).includes('AIza'), false);
-  assert.equal(firebaserc.projects?.default, 'chenab-media-production');
+  assert.equal(firebaserc.projects?.default, 'chenab-media-in');
 });
 
 test('.env.example declares empty VITE_FIREBASE_API_KEY placeholder and .gitignore excludes .env files', () => {
@@ -43,7 +43,7 @@ test('resolveFirebaseClientConfig rejects missing, blank, or placeholder VITE_FI
     assert.equal(result.ok, false);
     if (!result.ok) {
       assert.match(result.error, /VITE_FIREBASE_API_KEY/);
-      assert.match(result.error, /chenab-media-production/);
+      assert.match(result.error, /chenab-media-in/);
       assert.equal(result.error.includes('AIza'), false);
       if (typeof invalidKey === 'string' && invalidKey.trim().length > 0) {
         assert.equal(result.error.includes(invalidKey.trim()), false);
@@ -61,9 +61,9 @@ test('resolveFirebaseClientConfig succeeds when a valid VITE_FIREBASE_API_KEY is
   assert.equal(result.ok, true);
   if (result.ok) {
     assert.equal(result.config.apiKey, sampleValidKey);
-    assert.equal(result.config.projectId, 'chenab-media-production');
-    assert.equal(result.config.authDomain, 'chenab-media-production.firebaseapp.com');
-    assert.equal(result.config.storageBucket, 'chenab-media-production.firebasestorage.app');
+    assert.equal(result.config.projectId, 'chenab-media-in');
+    assert.equal(result.config.authDomain, 'chenab-media-in.firebaseapp.com');
+    assert.equal(result.config.storageBucket, 'chenab-media-in.firebasestorage.app');
     assert.equal(result.config.messagingSenderId, '798812181512');
     assert.equal(result.config.appId, '1:798812181512:web:d068cdab70d56f84522dbd');
   }

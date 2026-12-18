@@ -1,6 +1,6 @@
 # CHENAB Media — Firebase Hosting (Spark) + Standalone Express + ImageKit Production Guide
 
-This guide documents the active zero-budget production architecture for **CHENAB Media** (`chenabmedia.in`), targeting Firebase project **`chenab-media-production`** and the standard **`(default)`** Firestore database (region `asia-south1`).
+This guide documents the active zero-budget production architecture for **CHENAB Media** (`chenabmedia.in`), targeting Firebase project **`chenab-media-in`** and the standard **`(default)`** Firestore database (region `asia-south1`).
 
 ---
 
@@ -49,8 +49,8 @@ Because the Firebase Hosting frontend and Express API live on separate origins, 
   - `https://chenabmedia.in`
   - `https://www.chenabmedia.in`
   - `https://admin.chenabmedia.in`
-  - `https://chenab-media-production.web.app`
-  - `https://chenab-media-production.firebaseapp.com`
+  - `https://chenab-media-in.web.app`
+  - `https://chenab-media-in.firebaseapp.com`
 - **Optional additional origins:** Comma-separated exact `https://` origins in `CORS_ALLOWED_ORIGINS` (wildcards `*`, paths, queries, and credentials are rejected).
 - **Development origins:** `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:5173`, `http://127.0.0.1:5173` are allowed only when `NODE_ENV !== 'production'` and `STRICT_ADMIN_SDK !== 'true'`.
 - **Rejection policy:** Any disallowed `Origin` header receives HTTP `403` JSON (`Origin not allowed by CORS policy.`) with **no** `Access-Control-Allow-Origin` header and `Vary: Origin`. Wildcard `*` is never emitted.
@@ -76,7 +76,7 @@ Configure these strictly in your external backend host's secret environment (nev
 ```bash
 NODE_ENV="production"
 STRICT_ADMIN_SDK="true"
-FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account","project_id":"chenab-media-production",...}'
+FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account","project_id":"chenab-media-in",...}'
 BOOTSTRAP_ADMIN_EMAIL="shahtohid722@gmail.com"
 IMAGEKIT_PUBLIC_KEY="public_..."
 IMAGEKIT_PRIVATE_KEY="private_..."
@@ -86,16 +86,16 @@ CORS_ALLOWED_ORIGINS=""
 ```
 
 - **Firebase Admin SDK credentials on Render:**
-  - Set `FIREBASE_SERVICE_ACCOUNT_JSON` (minified JSON string of a service account key scoped exclusively to `chenab-media-production`) OR mount a Secret File at `/etc/secrets/firebase-service-account.json` with `GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/firebase-service-account.json`.
-  - On startup, `src/server/firebaseAdmin.ts` validates the JSON structure, normalizes escaped newlines in `private_key`, verifies `project_id === "chenab-media-production"`, never logs secrets, and exposes safe credential readiness booleans on `GET /api/admin/auth/status`.
+  - Set `FIREBASE_SERVICE_ACCOUNT_JSON` (minified JSON string of a service account key scoped exclusively to `chenab-media-in`) OR mount a Secret File at `/etc/secrets/firebase-service-account.json` with `GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/firebase-service-account.json`.
+  - On startup, `src/server/firebaseAdmin.ts` validates the JSON structure, normalizes escaped newlines in `private_key`, verifies `project_id === "chenab-media-in"`, never logs secrets, and exposes safe credential readiness booleans on `GET /api/admin/auth/status`.
   - If credentials or IAM permissions are missing on Render, protected `/api/admin/*` routes fail closed with HTTP `503` (`ADMIN_SDK_CREDENTIALS_INVALID` or `ADMIN_SDK_AUTH_UNAVAILABLE`) instead of misreporting valid Google sign-ins as `401` or `403`.
 - **Firebase Auth ID-token revocation checking:**
   - When `NODE_ENV=production` or `STRICT_ADMIN_SDK=true`, `verifyIdToken(token, true)` is enforced unconditionally on every protected `/api/admin/*` call (even if `FIREBASE_CHECK_REVOKED="false"` is set). Revoked sessions are rejected immediately with HTTP `401`.
-  - **IAM requirement:** Ensure the backend service account holds **Cloud Datastore User (`roles/datastore.user`)** and **Firebase Authentication Viewer (`roles/firebaseauth.viewer`)** on `chenab-media-production`.
+  - **IAM requirement:** Ensure the backend service account holds **Cloud Datastore User (`roles/datastore.user`)** and **Firebase Authentication Viewer (`roles/firebaseauth.viewer`)** on `chenab-media-in`.
 - **Production fail-closed rules:** When `NODE_ENV=production` or `STRICT_ADMIN_SDK=true`:
   - Client-side admin Firestore fallback is disabled (`clientFallbackAllowed: false`).
   - Missing or invalid ImageKit credentials reject uploads with HTTP `503` (`IMAGEKIT_NOT_CONFIGURED`) before buffering binaries; local `.media-uploads/` preview storage is disabled.
-- **Health check endpoint:** `GET /api/health` returns `{ ok: true, projectId: "chenab-media-production", firestoreDatabaseId: "(default)", runtimeMode: "production" }`.
+- **Health check endpoint:** `GET /api/health` returns `{ ok: true, projectId: "chenab-media-in", firestoreDatabaseId: "(default)", runtimeMode: "production" }`.
 
 ---
 
@@ -117,16 +117,16 @@ docker build \
 
 ## 7. Firebase Google Authentication & Authorized Domains Checklist
 
-In Firebase Console (`chenab-media-production` -> **Authentication -> Settings -> Authorized domains**), ensure these exact domains are present:
+In Firebase Console (`chenab-media-in` -> **Authentication -> Settings -> Authorized domains**), ensure these exact domains are present:
 - `chenabmedia.in`
 - `www.chenabmedia.in`
 - `admin.chenabmedia.in`
-- `chenab-media-production.web.app`
-- `chenab-media-production.firebaseapp.com`
+- `chenab-media-in.web.app`
+- `chenab-media-in.firebaseapp.com`
 
 Also verify in **Google Cloud Console -> APIs & Services -> Credentials**:
-1. The Browser OAuth 2.0 Web Client includes `https://chenabmedia.in`, `https://www.chenabmedia.in`, `https://admin.chenabmedia.in`, `https://chenab-media-production.web.app`, and `https://chenab-media-production.firebaseapp.com` under **Authorized JavaScript origins**, and `https://chenab-media-production.firebaseapp.com/__/auth/handler` under **Authorized redirect URIs**.
-2. The `VITE_FIREBASE_API_KEY` HTTP referrer restriction allows `https://chenabmedia.in/*`, `https://www.chenabmedia.in/*`, `https://admin.chenabmedia.in/*`, and `https://chenab-media-production.web.app/*` (and `chenab.onrender.com` if Render serves `/admin`).
+1. The Browser OAuth 2.0 Web Client includes `https://chenabmedia.in`, `https://www.chenabmedia.in`, `https://admin.chenabmedia.in`, `https://chenab-media-in.web.app`, and `https://chenab-media-in.firebaseapp.com` under **Authorized JavaScript origins**, and `https://chenab-media-in.firebaseapp.com/__/auth/handler` under **Authorized redirect URIs**.
+2. The `VITE_FIREBASE_API_KEY` HTTP referrer restriction allows `https://chenabmedia.in/*`, `https://www.chenabmedia.in/*`, `https://admin.chenabmedia.in/*`, and `https://chenab-media-in.web.app/*` (and `chenab.onrender.com` if Render serves `/admin`).
 3. If `auth/invalid-continue-uri` or `auth/unauthorized-domain` ever occurs during Google sign-in, confirm the origin matches an authorized domain and the client browser supports popup auth (third-party popup blockers or strict WebViews fall back cleanly with clear diagnostics).
 
 ---

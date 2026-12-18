@@ -9,7 +9,7 @@ process.env.STRICT_ADMIN_SDK = 'true';
 process.env.FIRESTORE_EMULATOR_HOST ??= '127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST ??= '127.0.0.1:9099';
 
-const PROJECT_ID = 'chenab-media-production';
+const PROJECT_ID = 'chenab-media-in';
 const DATABASE_ID = '(default)';
 const AUTH_EMULATOR_URL = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`;
 const FIRESTORE_EMULATOR_URL = `http://${process.env.FIRESTORE_EMULATOR_HOST}`;
