@@ -16,6 +16,7 @@ export interface FirebaseResolvedConfig {
   authDomain: string;
   storageBucket: string;
   messagingSenderId: string;
+  firestoreDatabaseId: string;
   measurementId?: string;
 }
 
@@ -44,6 +45,18 @@ export function resolveFirebaseClientConfig(params: {
     return {
       ok: false,
       error: 'Firebase projectId is missing in firebase-applet-config.json.',
+    };
+  }
+
+  const firestoreDatabaseId =
+    typeof baseConfig.firestoreDatabaseId === 'string'
+      ? baseConfig.firestoreDatabaseId.trim()
+      : '';
+
+  if (firestoreDatabaseId !== '(default)') {
+    return {
+      ok: false,
+      error: `Firestore database ID in firebase-applet-config.json must be "(default)" for project "${projectId}".`,
     };
   }
 
@@ -86,6 +99,7 @@ export function resolveFirebaseClientConfig(params: {
       authDomain,
       storageBucket,
       messagingSenderId,
+      firestoreDatabaseId,
       ...(typeof baseConfig.measurementId === 'string' && baseConfig.measurementId.trim()
         ? { measurementId: baseConfig.measurementId.trim() }
         : {}),

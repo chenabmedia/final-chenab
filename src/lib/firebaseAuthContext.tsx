@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import type { AdminRole } from '../types/media';
+import { isPrimaryOwnerUid } from './adminRbac';
 import { auth, firebaseConfigError, googleProvider } from './firebase';
 import { BOOTSTRAPPED_ADMIN_EMAIL, fetchOwnAdminRecord } from './firestoreClient';
 
@@ -58,7 +59,8 @@ export function FirebaseAuthProvider({ children }: { children: React.ReactNode }
 
       const email = (nextUser.email ?? '').trim().toLowerCase();
       const verified = nextUser.emailVerified === true;
-      const isBootstrapped = verified && email === BOOTSTRAPPED_ADMIN_EMAIL;
+      const isBootstrapped =
+        verified && email === BOOTSTRAPPED_ADMIN_EMAIL && isPrimaryOwnerUid(nextUser.uid);
 
       try {
         const record = await fetchOwnAdminRecord(nextUser.uid);

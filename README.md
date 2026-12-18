@@ -9,7 +9,7 @@ Design principle: **Less noise. Strong identity. Music first.**
 ## Architecture Overview (Zero-Budget Split Production)
 
 - **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS v4 deployed as a static SPA on **Firebase Hosting (Spark plan)** under project **`chenab-media-in`**.
-- **Public Data Layer:** Public routes read published content directly from **Cloud Firestore `(default)`** (`src/lib/cmsContext.tsx`) with zero reliance on the Express backend and zero sample/placeholder data rendered publicly.
+- **Public Data Layer:** Public routes read published content directly from **Cloud Firestore `(default)`** (Standard Edition, Native mode, `asia-south1`) via `src/lib/cmsContext.tsx` with zero reliance on the Express backend and zero sample/placeholder data rendered publicly.
 - **Admin & Media Backend:** Standalone **Express API service** (`server.ts` -> `dist-server/server.js`) compatible with free-tier Node/Docker hosts (e.g., Render), handling Firebase Auth ID-token verification, RBAC (`super_admin` / `admin` / `editor`), ImageKit uploads, CMS publishing, and migration workflows.
 - **API Routing & CORS:**
   - In development, frontend API calls use relative `"/api/..."` routed by Vite/Express on port `3000`.
@@ -62,7 +62,7 @@ Design principle: **Less noise. Strong identity. Music first.**
     │   ├── apiUrl.ts                 # Central API URL resolver (dev relative vs prod VITE_API_BASE_URL)
     │   ├── adminApi.ts               # Authenticated Express API client
     │   ├── cmsContext.tsx            # Direct Firestore public CMS reader (optional dev/API fallback)
-    │   ├── firebase.ts               # Firebase client SDK init (chenab-media-in, (default) DB)
+    │   ├── firebase.ts               # Firebase client SDK init (chenab-media-in, (default) Standard DB)
     │   └── adminRbac.ts              # Shared RBAC & anti-lockout validation rules
     ├── server/
     │   ├── corsConfig.ts             # Strict origin-allowlisted CORS middleware

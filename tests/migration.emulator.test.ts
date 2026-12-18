@@ -20,7 +20,7 @@ const appletConfig = JSON.parse(
 const PROJECT_ID = appletConfig.projectId;
 const AUTH_EMULATOR_URL = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`;
 const FIRESTORE_EMULATOR_URL = `http://${process.env.FIRESTORE_EMULATOR_HOST}`;
-const OWNER_UID = 'mig-owner-uid';
+const OWNER_UID = 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43';
 const OWNER_EMAIL = 'shahtohid722@gmail.com';
 
 let server: http.Server;
@@ -104,7 +104,7 @@ beforeEach(async () => {
   await clearDefaultDb();
 });
 
-test('Migration targets (default) Firestore database from firebase-applet-config.json and leaves separate named DBs untouched', async () => {
+test('Migration targets Standard (default) Firestore database from firebase-applet-config.json and leaves separate named DBs untouched', async () => {
   const { buildBaselineCmsState, buildBaselineMediaItems } = await import('../src/server/store');
   const { filterAuthenticMigrationRecords } = await import('../src/lib/migrationFilter');
 
@@ -252,7 +252,7 @@ test('Migration targets (default) Firestore database from firebase-applet-config
   assert.equal((await adminDb.collection('mediaLibrary').doc('media-seed-hero').get()).exists, false);
   assert.equal((await adminDb.collection('sitePages').doc('published').get()).exists, false);
 
-  // Configured (default) database received the migrated records and separate named DBs remain empty
+  // Standard (default) database received the migrated records while separate named DBs remain empty
   const defaultDb = getFirestore(getApp());
   assert.equal((await defaultDb.collection('releases').get()).size, 1);
   assert.equal((await defaultDb.collection('admins').get()).size, 1);

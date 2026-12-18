@@ -171,7 +171,7 @@ export function ImageCropModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-y-auto border border-[#2A2A2A] bg-[#0C0C0C]"
+        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-y-auto border border-[#2A2A2A] bg-[#0C0C0C] rounded-[20px]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-4 border-b border-[#222222] px-6 py-4">
@@ -187,7 +187,7 @@ export function ImageCropModal({
             type="button"
             onClick={onClose}
             aria-label="Close crop tool"
-            className="inline-flex h-10 w-10 items-center justify-center border border-[#2A2A2A] text-[#F5F5F5] hover:border-[#F5F5F5]"
+            className="inline-flex h-10 w-10 items-center justify-center border border-[#2A2A2A] text-[#F5F5F5] hover:border-[#F5F5F5] rounded-[10px]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -195,11 +195,11 @@ export function ImageCropModal({
 
         <div className="grid grid-cols-1 gap-6 p-6 md:grid-cols-12">
           {/* Canvas Preview */}
-          <div className="md:col-span-7 flex flex-col items-center justify-center border border-[#222222] bg-[#080808] p-4">
+          <div className="md:col-span-7 flex flex-col items-center justify-center border border-[#222222] bg-[#080808] p-4 rounded-[16px]">
             <canvas
               ref={canvasRef}
               aria-label="Cropped image preview"
-              className="max-h-[340px] max-w-full border border-[#2E2E2E] object-contain"
+              className="max-h-[340px] max-w-full border border-[#2E2E2E] object-contain rounded-[12px]"
             />
             <div className="mt-3 flex flex-wrap items-center justify-center gap-4 font-mono text-[11px] text-[#888888]">
               <span>
@@ -225,7 +225,7 @@ export function ImageCropModal({
                       key={preset.id}
                       type="button"
                       onClick={() => setPresetId(preset.id)}
-                      className={`px-3 py-2 text-left transition-colors ${
+                      className={`px-3 py-2 text-left transition-colors rounded-[10px] ${
                         active
                           ? 'bg-[#F5F5F5] text-[#0A0A0A]'
                           : 'border border-[#262626] bg-[#0D0D0D] text-[#CCCCCC] hover:border-[#555555]'
@@ -312,17 +312,17 @@ export function ImageCropModal({
             </div>
 
             {dimensionCheck && !dimensionCheck.valid ? (
-              <p role="alert" className="border border-[#3A3A3A] bg-[#141414] p-3 text-xs text-[#F5F5F5]">
+              <p role="alert" className="border border-[#3A3A3A] bg-[#141414] p-3 text-xs text-[#F5F5F5] rounded-[10px]">
                 {dimensionCheck.error}
               </p>
             ) : dimensionCheck?.warning ? (
-              <p className="border border-[#2A2A2A] bg-[#101010] p-3 font-mono text-[11px] text-[#AAAAAA]">
+              <p className="border border-[#2A2A2A] bg-[#101010] p-3 font-mono text-[11px] text-[#AAAAAA] rounded-[10px]">
                 {dimensionCheck.warning}
               </p>
             ) : null}
 
             {error ? (
-              <p role="alert" className="border border-[#3A3A3A] bg-[#141414] p-3 text-xs text-[#F5F5F5]">
+              <p role="alert" className="border border-[#3A3A3A] bg-[#141414] p-3 text-xs text-[#F5F5F5] rounded-[10px]">
                 {error}
               </p>
             ) : null}
@@ -333,7 +333,7 @@ export function ImageCropModal({
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[40px] border border-[#2E2E2E] px-4 py-2 text-xs uppercase tracking-[0.12em] text-[#F5F5F5] hover:border-[#F5F5F5]"
+            className="min-h-[40px] border border-[#2E2E2E] px-4 py-2 text-xs uppercase tracking-[0.12em] text-[#F5F5F5] hover:border-[#F5F5F5] rounded-[12px]"
           >
             Cancel
           </button>
@@ -341,7 +341,7 @@ export function ImageCropModal({
             type="button"
             disabled={exporting || Boolean(dimensionCheck && !dimensionCheck.valid)}
             onClick={() => void handleApplyCrop()}
-            className="inline-flex min-h-[40px] items-center gap-2 bg-[#F5F5F5] px-5 py-2 text-xs font-semibold uppercase tracking-[0.14em] text-[#0A0A0A] hover:opacity-90 disabled:opacity-40"
+            className="inline-flex min-h-[40px] items-center gap-2 bg-[#F5F5F5] px-5 py-2 text-xs font-semibold uppercase tracking-[0.14em] text-[#0A0A0A] hover:opacity-90 disabled:opacity-40 rounded-[12px]"
           >
             <Crop className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{exporting ? 'Cropping...' : 'Apply Crop'}</span>

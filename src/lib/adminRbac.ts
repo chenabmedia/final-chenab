@@ -2,10 +2,16 @@ import type { AdminAccount, AdminRole } from '../types/media';
 
 export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'shahtohid722@gmail.com';
 export const SOLE_SUPER_ADMIN_EMAIL = BOOTSTRAPPED_SUPER_ADMIN_EMAIL;
+export const SOLE_SUPER_ADMIN_UID = 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43';
 
 export function isPrimaryOwnerEmail(email: string | undefined | null): boolean {
   return typeof email === 'string' && email.trim().toLowerCase() === SOLE_SUPER_ADMIN_EMAIL;
 }
+
+export function isPrimaryOwnerUid(uid: string | undefined | null): boolean {
+  return typeof uid === 'string' && uid.trim() === SOLE_SUPER_ADMIN_UID;
+}
+
 
 export interface AdminMutationCheckInput {
   actorUid: string;

@@ -15,7 +15,7 @@ const DATABASE_ID = '(default)';
 const AUTH_EMULATOR_URL = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`;
 const FIRESTORE_EMULATOR_URL = `http://${process.env.FIRESTORE_EMULATOR_HOST}`;
 
-const OWNER_UID = 'owner-upload-uid';
+const OWNER_UID = 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43';
 const OWNER_EMAIL = 'shahtohid722@gmail.com';
 
 // Valid minimal 1x1 PNG binary

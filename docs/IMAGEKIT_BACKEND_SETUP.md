@@ -1,6 +1,6 @@
 # CHENAB Media — Firebase Hosting (Spark) + Standalone Express + ImageKit Production Guide
 
-This guide documents the active zero-budget production architecture for **CHENAB Media** (`chenabmedia.in`), targeting Firebase project **`chenab-media-in`** and the standard **`(default)`** Firestore database (region `asia-south1`).
+This guide documents the active zero-budget production architecture for **CHENAB Media** (`chenabmedia.in`), targeting Firebase project **`chenab-media-in`** and the **`(default)`** Cloud Firestore **Standard Edition** database (Firestore Native mode, region `asia-south1`, Firebase Spark plan).
 
 ---
 
@@ -9,7 +9,7 @@ This guide documents the active zero-budget production architecture for **CHENAB
 | Layer | Host / Service | Purpose |
 | :--- | :--- | :--- |
 | **Public & Admin SPA Frontend** | **Firebase Hosting (Spark Plan)** | Serves the static Vite bundle (`dist/`) on `chenabmedia.in`, `www.chenabmedia.in`, and `admin.chenabmedia.in`. |
-| **Public CMS Reads** | **Cloud Firestore `(default)`** | Public pages read published catalog, artists, events, and editorial copy directly from Firestore without requiring Express. |
+| **Public CMS Reads** | **Cloud Firestore `(default)` (Standard Edition)** | Public pages read published catalog, artists, events, and editorial copy directly from Firestore without requiring Express. |
 | **Admin Portal & Media API** | **Standalone Express Service** (e.g. Render free-tier Web Service via Node or `Dockerfile`) | Handles Firebase ID-token verification, RBAC (`super_admin` / `admin` / `editor`), ImageKit uploads, CMS publishing, and migration safeguards. |
 | **Media CDN** | **ImageKit** | Stores and serves uploaded release covers, artist portraits, posters, and editorial photography. |
 
@@ -131,8 +131,9 @@ Also verify in **Google Cloud Console -> APIs & Services -> Credentials**:
 
 ---
 
-## 8. Firebase Hosting Configuration (`firebase.json`)
+## 8. Firebase Hosting & Firestore Configuration (`firebase.json`)
 
-`firebase.json` is intentionally configured for static Hosting on the Spark plan:
+`firebase.json` is intentionally configured for static Hosting on the Spark plan and the `(default)` Firestore database:
 - `"firestore": { "rules": "firestore.rules", "indexes": "firestore.indexes.json" }`
+- Deploy Firestore rules & indexes to `(default)`: `firebase deploy --only firestore --project chenab-media-in`
 - `"hosting.public": "dist"` with only the SPA fallback rewrite `"**" -> "/index.html"` (no `/api/**` rewrite to Cloud Run).

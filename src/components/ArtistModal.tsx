@@ -33,7 +33,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
       onClick={onClose}
     >
       <div
-        className="relative max-h-[90vh] w-full max-w-3xl overflow-y-auto border border-[#2A2A2A] bg-[#0F0F0F] p-6 sm:p-8"
+        className="relative max-h-[90vh] w-full max-w-3xl overflow-y-auto border border-[#2A2A2A] bg-[#0F0F0F] p-6 sm:p-8 rounded-[20px]"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#222222] pb-5">
@@ -52,7 +52,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
             type="button"
             onClick={onClose}
             aria-label="Close artist profile"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center border border-[#2A2A2A] text-[#F5F5F5] transition-colors hover:border-[#F5F5F5]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center border border-[#2A2A2A] text-[#F5F5F5] transition-colors hover:border-[#F5F5F5] rounded-[10px]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -118,7 +118,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
                   href={artist.socialLinks.spotify}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 border border-[#2E2E2E] px-4 py-2 text-xs text-[#F5F5F5] transition-colors hover:border-[#F5F5F5]"
+                  className="inline-flex items-center gap-1.5 border border-[#2E2E2E] px-4 py-2 text-xs text-[#F5F5F5] transition-colors hover:border-[#F5F5F5] rounded-[12px]"
                 >
                   <span>Spotify</span>
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -129,7 +129,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
                   href={artist.socialLinks.instagram}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 border border-[#2E2E2E] px-4 py-2 text-xs text-[#F5F5F5] transition-colors hover:border-[#F5F5F5]"
+                  className="inline-flex items-center gap-1.5 border border-[#2E2E2E] px-4 py-2 text-xs text-[#F5F5F5] transition-colors hover:border-[#F5F5F5] rounded-[12px]"
                 >
                   <span>Instagram</span>
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -138,7 +138,7 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
               <Link
                 href="/contact"
                 onClick={onClose}
-                className="inline-flex items-center bg-[#F5F5F5] px-4 py-2 text-xs font-medium tracking-[0.12em] text-[#0A0A0A] uppercase transition-opacity hover:opacity-90"
+                className="inline-flex items-center bg-[#F5F5F5] px-4 py-2 text-xs font-medium tracking-[0.12em] text-[#0A0A0A] uppercase transition-opacity hover:opacity-90 rounded-[12px]"
               >
                 Booking Inquiry
               </Link>

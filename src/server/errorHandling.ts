@@ -1,12 +1,14 @@
 import type { Response } from 'express';
 
 export class AdminValidationError extends Error {
-  readonly status = 400;
-  readonly code = 'ADMIN_VALIDATION_ERROR';
+  readonly status: number;
+  readonly code: string;
 
-  constructor(message: string) {
+  constructor(message: string, status = 400, code = 'ADMIN_VALIDATION_ERROR') {
     super(message);
     this.name = 'AdminValidationError';
+    this.status = status;
+    this.code = code;
   }
 }
 

@@ -79,7 +79,7 @@ test('Compiled production backend bundle (dist-server/server.js) starts cleanly 
   try {
     await waitForServer(`${baseUrl}/api/admin/auth/status`);
 
-    // 1. Health endpoint confirms production mode and default Firestore DB
+    // 1. Health endpoint confirms production mode and Standard (default) Firestore DB
     const healthRes = await fetch(`${baseUrl}/api/health`, {
       headers: { Origin: 'https://chenabmedia.in' },
     });

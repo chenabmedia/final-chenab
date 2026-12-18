@@ -92,7 +92,7 @@ export function MediaFrame({
 
   return (
     <div
-      className={`relative overflow-hidden bg-[#111111] border border-[#222222] ${aspectClass} ${className}`}
+      className={`relative overflow-hidden bg-[#111111] border border-[#222222] rounded-[16px] ${aspectClass} ${className}`}
     >
       {showImage ? (
         <img

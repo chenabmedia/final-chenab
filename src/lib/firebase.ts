@@ -7,15 +7,19 @@ import { resolveFirebaseClientConfig } from './firebaseConfigValidation';
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID = '(default)';
 
-const envApiKey =
+const envMeta =
   typeof import.meta !== 'undefined' && import.meta.env
-    ? import.meta.env.VITE_FIREBASE_API_KEY
+    ? import.meta.env
     : undefined;
+
+const envApiKey = envMeta?.VITE_FIREBASE_API_KEY;
 
 const effectiveApiKey =
   envApiKey && envApiKey.trim().length > 0 && !envApiKey.includes('YOUR_FIREBASE_API_KEY')
     ? envApiKey
-    : (import.meta.env.DEV ? 'AIzaSyDevPreviewFallbackKeyForChenabMedia123456789' : envApiKey);
+    : envMeta?.DEV
+      ? 'AIzaSyDevPreviewFallbackKeyForChenabMedia123456789'
+      : envApiKey;
 
 const resolved = resolveFirebaseClientConfig({
   apiKey: effectiveApiKey,

@@ -67,7 +67,7 @@ export function Navbar() {
             href="/contact"
             aria-label="Contact CHENAB Media"
             aria-current={pathname === '/contact' ? 'page' : undefined}
-            className={`hidden md:inline-flex items-center gap-2 border px-3.5 py-2 text-[11px] font-medium tracking-[0.16em] whitespace-nowrap shrink-0 transition-colors duration-150 ${
+            className={`hidden md:inline-flex items-center gap-2 border px-3.5 py-2 text-[11px] font-medium tracking-[0.16em] whitespace-nowrap shrink-0 transition-colors duration-150 rounded-[12px] ${
               pathname === '/contact'
                 ? 'border-[#F5F5F5] bg-[#F5F5F5] text-[#0A0A0A]'
                 : 'border-[#2E2E2E] text-[#F5F5F5] hover:border-[#F5F5F5]'
@@ -83,7 +83,7 @@ export function Navbar() {
             aria-expanded={mobileOpen}
             aria-controls="mobile-navigation-drawer"
             aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            className="inline-flex md:hidden h-11 w-11 items-center justify-center border border-[#262626] text-[#F5F5F5] transition-colors duration-150 hover:border-[#F5F5F5]"
+            className="inline-flex md:hidden h-11 w-11 items-center justify-center border border-[#262626] text-[#F5F5F5] transition-colors duration-150 hover:border-[#F5F5F5] rounded-[12px]"
           >
             {mobileOpen ? (
               <X className="h-4 w-4" aria-hidden="true" />
@@ -99,7 +99,7 @@ export function Navbar() {
         <nav
           id="mobile-navigation-drawer"
           aria-label="Mobile navigation"
-          className="md:hidden border-t border-[#222222] bg-[#0A0A0A] px-6 py-6"
+          className="md:hidden border-t border-[#222222] bg-[#0A0A0A] px-6 py-6 rounded-b-[20px]"
         >
           <ul className="flex flex-col divide-y divide-[#1A1A1A]">
             {SITE_CONFIG.navigation.map((item) => {

@@ -28,7 +28,9 @@ import type {
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   isPrimaryOwnerEmail,
+  isPrimaryOwnerUid,
   SOLE_SUPER_ADMIN_EMAIL,
+  SOLE_SUPER_ADMIN_UID,
   validateAdminAccountMutation,
 } from '../lib/adminRbac';
 import type { FilteredMigrationPlan } from '../lib/migrationFilter';
@@ -41,7 +43,7 @@ import {
 
 interface FirebaseAppletConfig {
   projectId: string;
-  firestoreDatabaseId?: string;
+  firestoreDatabaseId: string;
 }
 
 export interface VerifiedAdminActor {
@@ -72,11 +74,22 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   if (!fs.existsSync(configPath)) {
     throw new Error('Missing firebase-applet-config.json in workspace root.');
   }
-  const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseAppletConfig;
-  if (!parsed.projectId || parsed.projectId === 'remixed-project-id') {
+  const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<FirebaseAppletConfig>;
+  const projectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  if (!projectId || projectId === 'remixed-project-id') {
     throw new Error('Firebase project is not provisioned in firebase-applet-config.json.');
   }
-  return parsed;
+  const firestoreDatabaseId =
+    typeof parsed.firestoreDatabaseId === 'string' ? parsed.firestoreDatabaseId.trim() : '';
+  if (firestoreDatabaseId !== '(default)') {
+    throw new Error(
+      'Firestore database ID in firebase-applet-config.json must be "(default)".'
+    );
+  }
+  return {
+    projectId,
+    firestoreDatabaseId,
+  };
 }
 
 const FIREBASE_CONFIG = loadFirebaseAppletConfig();
@@ -193,13 +206,10 @@ function getOrInitAdminApp(): App {
 
 const adminApp = getOrInitAdminApp();
 export const adminAuth = getAuth(adminApp);
-export const adminDb: Firestore =
-  FIREBASE_CONFIG.firestoreDatabaseId && FIREBASE_CONFIG.firestoreDatabaseId !== '(default)'
-    ? getFirestore(adminApp, FIREBASE_CONFIG.firestoreDatabaseId)
-    : getFirestore(adminApp);
+export const adminDb: Firestore = getFirestore(adminApp);
 
 export const SERVER_FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
-export const SERVER_FIRESTORE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+export const SERVER_FIRESTORE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId;
 
 export function getAdminSdkCredentialStatus(): AdminSdkCredentialStatus {
   return { ...adminSdkCredentialStatus };
@@ -392,7 +402,6 @@ export async function verifyFirebaseAdminToken(
   }
 
   const email = (decoded.email ?? '').trim().toLowerCase();
-  const isPrimaryOwner = email === getBootstrappedAdminEmail();
   if (!email || decoded.email_verified !== true) {
     return {
       ok: false,
@@ -401,6 +410,20 @@ export async function verifyFirebaseAdminToken(
       error: 'A verified administrator email address is required.',
     };
   }
+
+  const isPrimaryOwnerEmailMatch = email === getBootstrappedAdminEmail();
+  const isPrimaryOwnerUid = decoded.uid === SOLE_SUPER_ADMIN_UID;
+
+  if (isPrimaryOwnerEmailMatch && !isPrimaryOwnerUid) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PRIMARY_OWNER_UID_MISMATCH',
+      error: 'Authenticated UID does not match the designated primary owner UID for shahtohid722@gmail.com.',
+    };
+  }
+
+  const isPrimaryOwner = isPrimaryOwnerEmailMatch && isPrimaryOwnerUid;
 
   const displayName =
     (typeof decoded.name === 'string' && decoded.name.trim()) ||
@@ -1175,13 +1198,15 @@ export async function saveCmsViaAdminSdk(params: {
   cms: CmsState;
   mode: 'draft' | 'publish';
   actor: VerifiedAdminActor;
+  dbClient?: Pick<Firestore, 'batch' | 'collection'>;
 }): Promise<void> {
   const { cms, mode, actor } = params;
   if (mode === 'publish' && actor.role === 'editor') {
     throw new Error('Editors are not permitted to publish live CMS content.');
   }
 
-  const batch = adminDb.batch();
+  const dbClient = params.dbClient ?? adminDb;
+  const batch = dbClient.batch();
 
   const sitePayload = stripUndefined({
     publishStatus: mode === 'publish' ? 'published' : 'draft',
@@ -1199,25 +1224,25 @@ export async function saveCmsViaAdminSdk(params: {
 
   // Always keep draft in sync; publish additionally writes sitePages/published
   batch.set(
-    adminDb.collection('sitePages').doc('draft'),
+    dbClient.collection('sitePages').doc('draft'),
     { ...sitePayload, publishStatus: 'draft' },
     { merge: true }
   );
   if (mode === 'publish') {
-    batch.set(adminDb.collection('sitePages').doc('published'), sitePayload, { merge: true });
+    batch.set(dbClient.collection('sitePages').doc('published'), sitePayload, { merge: true });
   }
 
   // Persist artists, releases, events preserving existing createdAt & draft isolation
   const [existingReleases, existingArtists, existingEvents] = await Promise.all([
-    adminDb.collection('releases').get(),
-    adminDb.collection('artists').get(),
-    adminDb.collection('events').get(),
+    dbClient.collection('releases').get(),
+    dbClient.collection('artists').get(),
+    dbClient.collection('events').get(),
   ]);
 
   const existingReleaseMap = new Map(existingReleases.docs.map((d) => [d.id, d.data()]));
   cms.releases.forEach((release, idx) => {
     const prev = existingReleaseMap.get(release.id);
-    const ref = adminDb.collection('releases').doc(release.id);
+    const ref = dbClient.collection('releases').doc(release.id);
     batch.set(
       ref,
       stripUndefined({
@@ -1239,7 +1264,7 @@ export async function saveCmsViaAdminSdk(params: {
   const existingArtistMap = new Map(existingArtists.docs.map((d) => [d.id, d.data()]));
   cms.artists.forEach((artist, idx) => {
     const prev = existingArtistMap.get(artist.id);
-    const ref = adminDb.collection('artists').doc(artist.id);
+    const ref = dbClient.collection('artists').doc(artist.id);
     batch.set(
       ref,
       stripUndefined({
@@ -1261,7 +1286,7 @@ export async function saveCmsViaAdminSdk(params: {
   const existingEventMap = new Map(existingEvents.docs.map((d) => [d.id, d.data()]));
   cms.events.forEach((ev, idx) => {
     const prev = existingEventMap.get(ev.id);
-    const ref = adminDb.collection('events').doc(ev.id);
+    const ref = dbClient.collection('events').doc(ev.id);
     batch.set(
       ref,
       stripUndefined({
@@ -1280,7 +1305,7 @@ export async function saveCmsViaAdminSdk(params: {
     );
   });
 
-  const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+  const auditRef = dbClient.collection('auditLogs').doc(generateAuditLogId());
   batch.set(
     auditRef,
     buildAuditLogData({
@@ -1437,45 +1462,50 @@ export async function updatePaymentTransactionAdminSdk(params: {
 }
 
 export async function bootstrapSuperAdminAdminSdk(
-  actor: VerifiedAdminActor
+  actor: VerifiedAdminActor,
+  options?: { dbClient?: Pick<Firestore, 'collection' | 'runTransaction'> }
 ): Promise<{ status: 'created' | 'already_exists'; uid: string; email: string }> {
   const ownerEmail = getBootstrappedAdminEmail();
-  if (!actor.isBootstrapped || !isPrimaryOwnerEmail(actor.email)) {
+  const ownerUid = SOLE_SUPER_ADMIN_UID;
+
+  if (!actor.isBootstrapped || actor.email !== ownerEmail || actor.uid !== ownerUid) {
     throw new AdminValidationError(
-      'Only the verified primary owner email can run super_admin bootstrap.'
+      'Only the designated primary owner account (uid: fiXJZKa3MoZ4hnB6dEXTUWcOyM43, email: shahtohid722@gmail.com) can run super_admin bootstrap.',
+      403,
+      'SUPER_ADMIN_OWNERSHIP_REQUIRED'
     );
   }
 
-  const outcome = await adminDb.runTransaction(async (tx) => {
-    const adminsSnap = await tx.get(adminDb.collection('admins').limit(100));
-    const existingByOwnerEmail = adminsSnap.docs.find(
-      (d) => String(d.data()?.email ?? '').trim().toLowerCase() === ownerEmail
+  const dbClient = options?.dbClient ?? adminDb;
+  const outcome = await dbClient.runTransaction(async (tx) => {
+    const adminsSnap = await tx.get(dbClient.collection('admins').limit(100));
+    const conflictByEmail = adminsSnap.docs.find(
+      (d) => String(d.data()?.email ?? '').trim().toLowerCase() === ownerEmail && d.id !== ownerUid
     );
-    if (existingByOwnerEmail) {
-      if (existingByOwnerEmail.id !== actor.uid) {
-        throw new AdminValidationError(
-          'Primary owner email is already bound to a different administrator UID.'
-        );
-      }
-      const existingData = existingByOwnerEmail.data() as Record<string, unknown>;
-      if (existingData.role !== 'super_admin' || existingData.active !== true) {
-        tx.update(existingByOwnerEmail.ref, {
-          role: 'super_admin',
-          active: true,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
-      return 'already_exists' as const;
+    if (conflictByEmail) {
+      throw new AdminValidationError(
+        'Primary owner email is already bound to a conflicting administrator UID in Firestore.',
+        409,
+        'ADMIN_CONFLICT'
+      );
     }
 
-    const ref = adminDb.collection('admins').doc(actor.uid);
+    const ref = dbClient.collection('admins').doc(ownerUid);
     const snap = await tx.get(ref);
     if (snap.exists) {
-      return 'already_exists' as const;
+      const existingData = snap.data() as Record<string, unknown>;
+      if (existingData.role === 'super_admin' && existingData.active === true) {
+        return 'already_exists' as const;
+      }
+      throw new AdminValidationError(
+        'An administrator document already exists for the primary owner UID with non-standard configuration or role. Manual inspection required.',
+        409,
+        'ADMIN_CONFLICT'
+      );
     }
 
     tx.create(ref, {
-      uid: actor.uid,
+      uid: ownerUid,
       email: ownerEmail,
       displayName: actor.displayName,
       role: 'super_admin',
@@ -1484,21 +1514,23 @@ export async function bootstrapSuperAdminAdminSdk(
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
-    const auditRef = adminDb.collection('auditLogs').doc(generateAuditLogId());
+
+    const auditRef = dbClient.collection('auditLogs').doc(generateAuditLogId());
     tx.create(
       auditRef,
       buildAuditLogData({
         action: 'admin.bootstrap',
         resourceType: 'admins',
-        resourceId: actor.uid,
+        resourceId: ownerUid,
         actor,
-        summary: `Bootstrapped primary super_admin document for ${actor.email} (${actor.uid})`,
+        summary: `Bootstrapped primary super_admin document for ${ownerEmail} (${ownerUid})`,
       })
     );
+
     return 'created' as const;
   });
 
-  return { status: outcome, uid: actor.uid, email: actor.email };
+  return { status: outcome, uid: ownerUid, email: ownerEmail };
 }
 
 export async function upsertAdminAccountAdminSdk(params: {

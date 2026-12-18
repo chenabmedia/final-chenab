@@ -22,7 +22,7 @@ import {
 } from 'firebase/firestore';
 
 const PROJECT_ID = 'chenab-media-in';
-const OWNER_UID = 'owner-uid-01';
+const OWNER_UID = 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43';
 const OWNER_EMAIL = 'shahtohid722@gmail.com';
 const ADMIN_UID = 'admin-uid-02';
 const ADMIN_EMAIL = 'admin@chenabmedia.in';

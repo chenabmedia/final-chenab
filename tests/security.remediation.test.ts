@@ -309,7 +309,7 @@ test('shouldCheckRevokedTokens enforces revocation checking in production regard
       verifyIdToken: async (_token, checkRevoked) => {
         seenFlags.push(Boolean(checkRevoked));
         return {
-          uid: 'owner-uid',
+          uid: 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43',
           email: 'shahtohid722@gmail.com',
           email_verified: true,
           name: 'CHENAB Owner',

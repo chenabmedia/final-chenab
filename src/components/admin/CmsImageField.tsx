@@ -138,11 +138,11 @@ export function CmsImageField({
   };
 
   return (
-    <div className="border border-[#222222] bg-[#0E0E0E] p-5">
+    <div className="border border-[#222222] bg-[#0E0E0E] p-5 rounded-[16px]">
       <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
         {/* Preview Thumbnail */}
         <div
-          className={`w-full sm:w-36 shrink-0 overflow-hidden border border-[#262626] bg-[#0A0A0A] ${aspectClass}`}
+          className={`w-full sm:w-36 shrink-0 overflow-hidden border border-[#262626] bg-[#0A0A0A] rounded-[12px] ${aspectClass}`}
         >
           {imageUrl ? (
             <img
@@ -177,7 +177,7 @@ export function CmsImageField({
               type="button"
               disabled={busy}
               onClick={() => uploadInputRef.current?.click()}
-              className="inline-flex min-h-[38px] items-center gap-1.5 bg-[#F5F5F5] px-3.5 py-2 text-[11px] font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase whitespace-nowrap transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="inline-flex min-h-[38px] items-center gap-1.5 bg-[#F5F5F5] px-3.5 py-2 text-[11px] font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase whitespace-nowrap transition-opacity hover:opacity-90 disabled:opacity-50 rounded-[12px]"
             >
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Upload New</span>
@@ -187,7 +187,7 @@ export function CmsImageField({
               type="button"
               disabled={busy}
               onClick={() => setPickerOpen(true)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2E2E2E] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#F5F5F5] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] disabled:opacity-50"
+              className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2E2E2E] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#F5F5F5] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] disabled:opacity-50 rounded-[12px]"
             >
               <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Select Library</span>
@@ -200,7 +200,7 @@ export function CmsImageField({
                     type="button"
                     disabled={busy}
                     onClick={() => replaceInputRef.current?.click()}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2E2E2E] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#F5F5F5] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] disabled:opacity-50"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2E2E2E] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#F5F5F5] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] disabled:opacity-50 rounded-[12px]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Replace</span>
@@ -211,7 +211,7 @@ export function CmsImageField({
                   type="button"
                   disabled={busy}
                   onClick={handleRemove}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2A2A2A] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#999999] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] hover:text-[#F5F5F5] disabled:opacity-50"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2A2A2A] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#999999] uppercase whitespace-nowrap transition-colors hover:border-[#F5F5F5] hover:text-[#F5F5F5] disabled:opacity-50 rounded-[12px]"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Remove</span>

@@ -30,6 +30,7 @@ service cloud.firestore {
 
     function isBootstrappedSuperAdmin() {
       return isVerifiedUser() &&
+        request.auth.uid == 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43' &&
         'email' in request.auth.token &&
         request.auth.token.email.lower() == 'shahtohid722@gmail.com';
     }
@@ -426,7 +427,9 @@ service cloud.firestore {
         isReqString(data, 'displayName', 1, 120) &&
         (
           data.role in ['admin', 'editor'] ||
-          (data.role == 'super_admin' && data.email.lower() == 'shahtohid722@gmail.com')
+          (data.role == 'super_admin' &&
+            data.uid == 'fiXJZKa3MoZ4hnB6dEXTUWcOyM43' &&
+            data.email.lower() == 'shahtohid722@gmail.com')
         ) &&
         data.active is bool &&
         isReqString(data, 'addedBy', 1, 128) &&

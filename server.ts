@@ -1426,7 +1426,7 @@ export async function createAppServer() {
   // --- Vite Dev Middleware / Production Static Hosting ---
 
   if (process.env.DISABLE_VITE_MIDDLEWARE !== 'true') {
-    if (!isProd) {
+    if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },
@@ -1451,7 +1451,7 @@ export async function createAppServer() {
   return app;
 }
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
 
 if (process.env.SKIP_SERVER_AUTO_START !== 'true') {
   createAppServer()

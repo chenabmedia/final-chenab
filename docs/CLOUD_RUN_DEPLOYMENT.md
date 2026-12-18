@@ -2,19 +2,15 @@
 
 > **STATUS: HISTORICAL / OBSOLETE — DO NOT USE FOR PRODUCTION DEPLOYMENT**
 >
-> This document describes a superseded billing-enabled Google Cloud Run deployment targeting the legacy `chenab-media-in` project and named Enterprise database (`ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d`).
->
-> **Active architecture:** CHENAB Media now targets **`chenab-media-in`** with the standard **`(default)`** Firestore database under a zero-budget split deployment:
-> - **Frontend:** Static SPA on **Firebase Hosting (Spark plan)**
-> - **Backend:** Separately hosted **Express API service** (Node/Docker, compatible with free-tier providers such as Render) connected via `VITE_API_BASE_URL` and explicit origin-allowlisted CORS
+> This document describes a superseded Google Cloud Run deployment sequence. The active zero-budget architecture runs on **Firebase Hosting (Spark)**, **Cloud Firestore `(default)` Standard Edition** (`asia-south1`, Native mode), and a standalone **Express API service** on **Render** connected via `VITE_API_BASE_URL` and explicit origin-allowlisted CORS.
 >
 > Follow **`docs/IMAGEKIT_BACKEND_SETUP.md`** and **`README.md`** for all active setup, Docker build, environment variable, and deployment instructions.
 
 ---
 
-Legacy Target Project (Deprecated): `chenab-media-in`
-Legacy Named Firestore Database (Deprecated): `ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d`
-Primary Super Admin Email: `shahtohid722@gmail.com`
+Project: `chenab-media-in`
+Active Firestore Database: `(default)` (`asia-south1`, Standard Edition, Native mode)
+Primary Super Admin Email: `shahtohid722@gmail.com` (`fiXJZKa3MoZ4hnB6dEXTUWcOyM43`)
 
 ---
 
@@ -56,7 +52,7 @@ gcloud builds get-default-service-account --project="chenab-media-in"
 
 | Role | Scope | Purpose | Auto-Granted or Explicit |
 | :--- | :--- | :--- | :--- |
-| `roles/datastore.user` | Project `chenab-media-in` **with IAM condition**: `resource.name == "projects/chenab-media-in/databases/ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d"` | Firestore data-plane reads/writes/transactions strictly on the named CHENAB Media database (excludes `(default)`) | Explicit |
+| `roles/datastore.user` | Project `chenab-media-in` | Firestore data-plane reads/writes/transactions on `(default)` | Explicit |
 | `roles/secretmanager.secretAccessor` | **Individually on each secret** (`IMAGEKIT_PUBLIC_KEY`, `IMAGEKIT_PRIVATE_KEY`, `IMAGEKIT_URL_ENDPOINT`) | Read ImageKit credentials at container startup | Explicit |
 | `roles/firebaseauth.viewer` *(Optional)* | Project `chenab-media-in` | **Only** needed if `FIREBASE_CHECK_REVOKED=true`; `verifyIdToken(token)` with `false` verifies signatures via public JWKS and needs zero IAM | Explicit (optional) |
 
@@ -88,7 +84,7 @@ Open `https://shell.cloud.google.com` from the project root and run:
 gcloud config set project chenab-media-in
 
 FIRESTORE_LOC="$(gcloud firestore databases describe \
-  --database="ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d" \
+  --database="(default)" \
   --project="chenab-media-in" \
   --format="value(locationId)")"
 echo "Verified Firestore locationId: ${FIRESTORE_LOC}"
@@ -129,11 +125,10 @@ if ! gcloud iam service-accounts describe "$SA_EMAIL" --project="chenab-media-in
   sleep 15
 fi
 
-# 5. Grant database-scoped Firestore role to runtime SA
+# 5. Grant Firestore role to runtime SA
 gcloud projects add-iam-policy-binding chenab-media-in \
   --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/datastore.user" \
-  --condition='expression=resource.name=="projects/chenab-media-in/databases/ai-studio-chenabmediaoffic-ff0fb717-4f44-4977-8543-e88eaebed49d",title=chenab-media-named-db-only,description=Restrict Cloud Run runtime Firestore access to the named CHENAB Media database'
+  --role="roles/datastore.user"
 
 # Grant deployer permission to attach runtime SA
 DEPLOYER_EMAIL="$(gcloud config get-value account)"
