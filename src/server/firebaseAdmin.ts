@@ -36,7 +36,12 @@ import {
   validateAdminAccountMutation,
 } from '../lib/adminRbac';
 import type { FilteredMigrationPlan } from '../lib/migrationFilter';
-import { createEmptyPublishedCmsState } from '../lib/cmsEmptyState';
+import { createEmptyPublishedCmsState, createEmptyTicketedEvent } from '../lib/cmsEmptyState';
+import {
+  formatDependentRecordsMessage,
+  hasTicketedShowContent,
+  type ShowDependentRecordsSummary,
+} from '../lib/cmsShowHelpers';
 import {
   AdminValidationError,
   MediaForbiddenError,
@@ -752,17 +757,30 @@ export async function readAdminWorkspaceFromAdminSdk(
     })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
+  const draftRaw = draftSnap.exists ? (draftSnap.data() as Record<string, unknown>) : null;
+  const publishedRaw = publishedSnap.exists
+    ? (publishedSnap.data() as Record<string, unknown>)
+    : null;
+  const emptyCms = createEmptyPublishedCmsState();
+
   const mapSiteDoc = (
-    snap: FirebaseFirestore.DocumentSnapshot,
-    onlyPublishedEntities: boolean
+    site: Record<string, unknown> | null,
+    onlyPublishedEntities: boolean,
+    fallbackSite?: Record<string, unknown> | null
   ): CmsState | null => {
-    if (!snap.exists) return null;
-    const site = snap.data() as Record<string, unknown>;
+    if (!site) return null;
+    const siteTicketed = site.ticketedEvent as CmsState['ticketedEvent'] | undefined;
+    const fallbackTicketed = fallbackSite?.ticketedEvent as CmsState['ticketedEvent'] | undefined;
+    const resolvedTicketed =
+      onlyPublishedEntities || hasTicketedShowContent(siteTicketed) || !hasTicketedShowContent(fallbackTicketed)
+        ? (siteTicketed ?? emptyCms.ticketedEvent)
+        : fallbackTicketed!;
+
     return {
-      homepageHero: site.homepageHero as CmsState['homepageHero'],
-      aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+      homepageHero: (site.homepageHero as CmsState['homepageHero']) ?? emptyCms.homepageHero,
+      aboutVisual: (site.aboutVisual as CmsState['aboutVisual']) ?? emptyCms.aboutVisual,
       promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
-      ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+      ticketedEvent: resolvedTicketed,
       ...(site.homepageContent
         ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
         : {}),
@@ -783,6 +801,20 @@ export async function readAdminWorkspaceFromAdminSdk(
       updatedAt: serializeTimestamp(site.updatedAt),
     };
   };
+
+  // Never drop catalog collections or live show data when sitePages/draft is absent.
+  const effectiveDraftSource: Record<string, unknown> | null =
+    draftRaw ??
+    publishedRaw ??
+    (allReleases.length > 0 || allArtists.length > 0 || allEvents.length > 0
+      ? {
+          homepageHero: emptyCms.homepageHero,
+          aboutVisual: emptyCms.aboutVisual,
+          promotionalGraphics: [],
+          ticketedEvent: emptyCms.ticketedEvent,
+          publishStatus: 'draft',
+        }
+      : null);
 
   const mediaItems = mediaSnap.docs
     .map((d) => ({ ...(d.data() as unknown as MediaItem), id: d.id }))
@@ -877,8 +909,8 @@ export async function readAdminWorkspaceFromAdminSdk(
       : null;
 
   return {
-    draftCms: mapSiteDoc(draftSnap, false) ?? mapSiteDoc(publishedSnap, false) ?? fallbackDraftCms,
-    publishedCms: mapSiteDoc(publishedSnap, true) ?? fallbackPublishedCms,
+    draftCms: mapSiteDoc(effectiveDraftSource, false, publishedRaw) ?? fallbackDraftCms,
+    publishedCms: mapSiteDoc(publishedRaw, true) ?? fallbackPublishedCms,
     mediaItems,
     demoSubmissions,
     ticketOrders,
@@ -1603,6 +1635,319 @@ export async function saveTicketedShowAdminSdk(params: {
   };
 }
 
+export class ShowHasDependentRecordsError extends Error {
+  public readonly status = 409;
+  public readonly code = 'SHOW_HAS_DEPENDENT_RECORDS';
+  public readonly dependencies: ShowDependentRecordsSummary;
+
+  constructor(dependencies: ShowDependentRecordsSummary) {
+    super(formatDependentRecordsMessage(dependencies));
+    this.name = 'ShowHasDependentRecordsError';
+    this.dependencies = dependencies;
+  }
+}
+
+type QueryableDbClient = Pick<Firestore, 'collection' | 'runTransaction'>;
+
+function chunkStrings(items: string[], size: number): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+export async function inspectShowDependentRecordsAdminSdk(params: {
+  showId: string;
+  dbClient?: QueryableDbClient;
+}): Promise<ShowDependentRecordsSummary> {
+  const cleanShowId = params.showId.trim();
+  const checkedAt = new Date().toISOString();
+  if (!cleanShowId) {
+    return {
+      hasDependencies: false,
+      ticketOrders: 0,
+      paymentTransactions: 0,
+      issuedTickets: 0,
+      refunds: 0,
+      checkIns: 0,
+      checkedAt,
+    };
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  const [ordersSnap, issuedSnap] = await Promise.all([
+    dbClient.collection('ticketOrders').where('eventId', '==', cleanShowId).limit(100).get(),
+    dbClient.collection('issuedTickets').where('eventId', '==', cleanShowId).limit(100).get(),
+  ]);
+
+  const orderIds = ordersSnap.docs.map((d) => d.id);
+  const paymentTxIds = new Set<string>();
+  const refundKeys = new Set<string>();
+  const checkedInTicketOrderIds = new Set<string>();
+  let checkIns = 0;
+
+  for (const orderDoc of ordersSnap.docs) {
+    const data = (orderDoc.data() ?? {}) as Record<string, unknown>;
+    if (data.status === 'refunded') {
+      refundKeys.add(`order:${orderDoc.id}`);
+    }
+    if (typeof data.paymentTransactionId === 'string' && data.paymentTransactionId.trim()) {
+      paymentTxIds.add(data.paymentTransactionId.trim());
+    }
+  }
+
+  for (const ticketDoc of issuedSnap.docs) {
+    const data = (ticketDoc.data() ?? {}) as Record<string, unknown>;
+    if (data.status === 'refunded' || Boolean(data.refundedAt)) {
+      refundKeys.add(`ticket:${ticketDoc.id}`);
+    }
+    if (data.status === 'checked_in' || Boolean(data.checkedInAt)) {
+      checkIns += 1;
+      if (typeof data.orderId === 'string' && data.orderId.trim()) {
+        checkedInTicketOrderIds.add(data.orderId.trim());
+      }
+    }
+  }
+
+  for (const orderDoc of ordersSnap.docs) {
+    const data = (orderDoc.data() ?? {}) as Record<string, unknown>;
+    if (data.status === 'checked_in' && !checkedInTicketOrderIds.has(orderDoc.id)) {
+      checkIns += 1;
+    }
+  }
+
+  // Also check linked paymentTransactions by orderId in batches of 30 (Firestore 'in' limit)
+  for (const batch of chunkStrings(orderIds, 30)) {
+    const txSnap = await dbClient
+      .collection('paymentTransactions')
+      .where('orderId', 'in', batch)
+      .limit(100)
+      .get();
+    for (const txDoc of txSnap.docs) {
+      paymentTxIds.add(txDoc.id);
+      const data = (txDoc.data() ?? {}) as Record<string, unknown>;
+      if (
+        data.status === 'refunded' ||
+        (typeof data.refundStatus === 'string' && data.refundStatus.trim().length > 0) ||
+        (typeof data.refundReferenceId === 'string' && data.refundReferenceId.trim().length > 0)
+      ) {
+        refundKeys.add(`tx:${txDoc.id}`);
+      }
+    }
+  }
+
+  const ticketOrders = ordersSnap.docs.length;
+  const issuedTickets = issuedSnap.docs.length;
+  const paymentTransactions = paymentTxIds.size;
+  const refunds = refundKeys.size;
+
+  return {
+    hasDependencies: ticketOrders > 0 || paymentTransactions > 0 || issuedTickets > 0 || refunds > 0 || checkIns > 0,
+    ticketOrders,
+    paymentTransactions,
+    issuedTickets,
+    refunds,
+    checkIns,
+    checkedAt,
+  };
+}
+
+export async function archiveTicketedShowAdminSdk(params: {
+  actor: VerifiedAdminActor;
+  dbClient?: QueryableDbClient;
+}): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  if (params.actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to archive live show details.');
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  let archivedShow: CmsTicketedEvent = createEmptyTicketedEvent();
+  let previousTitle = '';
+
+  await dbClient.runTransaction(async (tx) => {
+    const draftRef = dbClient.collection('sitePages').doc('draft');
+    const publishedRef = dbClient.collection('sitePages').doc('published');
+    const [draftSnap, publishedSnap] = await Promise.all([tx.get(draftRef), tx.get(publishedRef)]);
+
+    const draftPrev = draftSnap.exists ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+
+    const pubShow =
+      publishedPrev.ticketedEvent && typeof publishedPrev.ticketedEvent === 'object'
+        ? (publishedPrev.ticketedEvent as CmsTicketedEvent)
+        : undefined;
+    const draftShow =
+      draftPrev.ticketedEvent && typeof draftPrev.ticketedEvent === 'object'
+        ? (draftPrev.ticketedEvent as CmsTicketedEvent)
+        : undefined;
+    const baseShow = hasTicketedShowContent(pubShow) ? pubShow! : draftShow;
+    if (!hasTicketedShowContent(baseShow)) {
+      throw new Error('SHOW_NOT_FOUND');
+    }
+
+    previousTitle = baseShow!.title?.trim() || baseShow!.id?.trim() || 'Live Show';
+    archivedShow = stripUndefined({
+      ...baseShow!,
+      showStatus: 'Archive',
+    }) as unknown as CmsTicketedEvent;
+
+    tx.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: 'draft',
+        ticketedEvent: archivedShow,
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (publishedSnap.exists) {
+      tx.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: archivedShow,
+          updatedBy: params.actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+          publishedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    tx.create(
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: 'show.archive',
+        resourceType: 'sitePages',
+        resourceId: 'published',
+        actor: params.actor,
+        summary: `Archived live show "${previousTitle}" (historical records preserved)`,
+      })
+    );
+  });
+
+  return {
+    ticketedEvent: archivedShow,
+    previousTitle,
+  };
+}
+
+export async function deleteTicketedShowAdminSdk(params: {
+  actor: VerifiedAdminActor;
+  dbClient?: QueryableDbClient;
+}): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  if (params.actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to delete live show details.');
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  const emptyShow = createEmptyTicketedEvent();
+
+  // Check current show IDs & dependent ticket/payment/refund/check-in records BEFORE deleting
+  const draftPreSnap = await dbClient.collection('sitePages').doc('draft').get();
+  const publishedPreSnap = await dbClient.collection('sitePages').doc('published').get();
+  const preDraftShow =
+    draftPreSnap.exists && draftPreSnap.data()?.ticketedEvent && typeof draftPreSnap.data()?.ticketedEvent === 'object'
+      ? (draftPreSnap.data()!.ticketedEvent as { id?: unknown; title?: unknown })
+      : undefined;
+  const prePubShow =
+    publishedPreSnap.exists && publishedPreSnap.data()?.ticketedEvent && typeof publishedPreSnap.data()?.ticketedEvent === 'object'
+      ? (publishedPreSnap.data()!.ticketedEvent as { id?: unknown; title?: unknown })
+      : undefined;
+  const candidateShowId =
+    (typeof prePubShow?.id === 'string' && prePubShow.id.trim()) ||
+    (typeof preDraftShow?.id === 'string' && preDraftShow.id.trim()) ||
+    '';
+
+  if (candidateShowId) {
+    const dependencies = await inspectShowDependentRecordsAdminSdk({
+      showId: candidateShowId,
+      dbClient,
+    });
+    if (dependencies.hasDependencies) {
+      throw new ShowHasDependentRecordsError(dependencies);
+    }
+  }
+
+  let previousTitle = '';
+
+  await dbClient.runTransaction(async (tx) => {
+    const draftRef = dbClient.collection('sitePages').doc('draft');
+    const publishedRef = dbClient.collection('sitePages').doc('published');
+    const [draftSnap, publishedSnap] = await Promise.all([tx.get(draftRef), tx.get(publishedRef)]);
+
+    const draftPrev = draftSnap.exists ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+
+    const pubShow =
+      publishedPrev.ticketedEvent && typeof publishedPrev.ticketedEvent === 'object'
+        ? (publishedPrev.ticketedEvent as { title?: unknown; id?: unknown })
+        : undefined;
+    const draftShow =
+      draftPrev.ticketedEvent && typeof draftPrev.ticketedEvent === 'object'
+        ? (draftPrev.ticketedEvent as { title?: unknown; id?: unknown })
+        : undefined;
+    previousTitle =
+      (typeof pubShow?.title === 'string' && pubShow.title.trim()) ||
+      (typeof draftShow?.title === 'string' && draftShow.title.trim()) ||
+      (typeof pubShow?.id === 'string' && pubShow.id.trim()) ||
+      (typeof draftShow?.id === 'string' && draftShow.id.trim()) ||
+      'Live Show';
+
+    tx.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: 'draft',
+        ticketedEvent: emptyShow,
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (publishedSnap.exists) {
+      tx.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: emptyShow,
+          updatedBy: params.actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+          publishedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    tx.create(
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: 'show.delete',
+        resourceType: 'sitePages',
+        resourceId: 'published',
+        actor: params.actor,
+        summary: `Deleted live show "${previousTitle}"`,
+      })
+    );
+  });
+
+  return {
+    ticketedEvent: emptyShow,
+    previousTitle,
+  };
+}
+
 export async function saveSiteContentAdminSdk(params: {
   patch: SiteContentPatch;
   mode: 'draft' | 'publish';
@@ -1680,9 +2025,41 @@ export async function deleteCmsEntityAdminSdk(params: {
   entityType: 'releases' | 'artists' | 'events';
   id: string;
   actor: VerifiedAdminActor;
+  dbClient?: QueryableDbClient;
 }): Promise<void> {
-  await adminDb.runTransaction(async (tx) => {
-    const ref = adminDb.collection(params.entityType).doc(params.id);
+  const dbClient = params.dbClient ?? adminDb;
+
+  if (params.entityType === 'events') {
+    const dependencies = await inspectShowDependentRecordsAdminSdk({
+      showId: params.id,
+      dbClient,
+    });
+    if (dependencies.hasDependencies) {
+      throw new ShowHasDependentRecordsError(dependencies);
+    }
+    const pubSnap = await dbClient.collection('sitePages').doc('published').get();
+    const pubShow = pubSnap.exists
+      ? (pubSnap.data()?.ticketedEvent as { id?: unknown; associatedEventId?: unknown } | undefined)
+      : undefined;
+    if (
+      pubShow &&
+      pubShow.associatedEventId === params.id &&
+      typeof pubShow.id === 'string' &&
+      pubShow.id.trim() &&
+      pubShow.id.trim() !== params.id
+    ) {
+      const linkedDeps = await inspectShowDependentRecordsAdminSdk({
+        showId: pubShow.id.trim(),
+        dbClient,
+      });
+      if (linkedDeps.hasDependencies) {
+        throw new ShowHasDependentRecordsError(linkedDeps);
+      }
+    }
+  }
+
+  await dbClient.runTransaction(async (tx) => {
+    const ref = dbClient.collection(params.entityType).doc(params.id);
     const snap = await tx.get(ref);
     if (!snap.exists) {
       throw new Error('ENTITY_NOT_FOUND');
@@ -1696,7 +2073,7 @@ export async function deleteCmsEntityAdminSdk(params: {
     const title = data.title || data.name || params.id;
     tx.delete(ref);
     tx.create(
-      adminDb.collection('auditLogs').doc(generateAuditLogId()),
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
       buildAuditLogData({
         action: labelMap[params.entityType],
         resourceType: params.entityType,
@@ -1778,6 +2155,8 @@ export async function updatePaymentTransactionAdminSdk(params: {
   refundReferenceId?: string;
   refundReason?: string;
   refundNotes?: string;
+  cashfreeProcessingFeeInr?: number;
+  netSettlementInr?: number;
   actor: VerifiedAdminActor;
 }): Promise<void> {
   await adminDb.runTransaction(async (tx) => {
@@ -1797,6 +2176,8 @@ export async function updatePaymentTransactionAdminSdk(params: {
           params.refundReason !== undefined ? params.refundReason.slice(0, 300) : undefined,
         refundNotes:
           params.refundNotes !== undefined ? params.refundNotes.slice(0, 1000) : undefined,
+        cashfreeProcessingFeeInr: params.cashfreeProcessingFeeInr,
+        netSettlementInr: params.netSettlementInr,
         updatedBy: params.actor.email,
         updatedAt: FieldValue.serverTimestamp(),
       })

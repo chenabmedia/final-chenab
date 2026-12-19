@@ -1,14 +1,25 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Minus, Plus, ShieldCheck } from 'lucide-react';
 import { MediaFrame } from '../components/MediaFrame';
 import { PageHeader } from '../components/PageHeader';
+import { resolveApiUrl } from '../lib/apiUrl';
 import { useCms } from '../lib/cmsContext';
 import {
+  openCashfreeCheckout,
+  saveTicketSession,
+} from '../lib/payments/cashfreeSdk';
+import {
   buildProviderNeutralOrderIntent,
+  fetchServerPaymentConfig,
   getActivePaymentGatewayStatus,
+  type ServerPaymentConfig,
   type TicketPaymentOrderIntent,
 } from '../lib/payments/paymentGateway';
-import { Link } from '../lib/router';
+import { Link, useRouter } from '../lib/router';
+import {
+  formatConvenienceFeeLabel,
+  normalizeConvenienceFeeConfig,
+} from '../lib/ticketPricing';
 import {
   calculateTicketOrder,
   createReferenceCode,
@@ -23,14 +34,21 @@ interface PreparedReservation {
   intent: TicketPaymentOrderIntent;
   categoryName: string;
   subtotalInr: number;
+  convenienceFeeInr: number;
+  totalAmountInr: number;
 }
 
 export function TicketPage() {
   const { cms } = useCms();
+  const { navigate } = useRouter();
   const event = cms.ticketedEvent;
   const categories = event?.categories ?? [];
-  const hasPublishedEvent = Boolean(event?.title?.trim()) && categories.length > 0;
-  const gatewayStatus = useMemo(() => getActivePaymentGatewayStatus(), []);
+  const hasPublishedEvent =
+    Boolean(event?.title?.trim()) &&
+    event?.showStatus !== 'Archive' &&
+    categories.length > 0;
+  const fallbackGatewayStatus = useMemo(() => getActivePaymentGatewayStatus(), []);
+  const [serverConfig, setServerConfig] = useState<ServerPaymentConfig | null>(null);
 
   const [booking, setBooking] = useState<TicketBookingInput>({
     categoryId: categories[0]?.id ?? '',
@@ -41,6 +59,24 @@ export function TicketPage() {
   });
   const [errors, setErrors] = useState<ValidationErrors<TicketBookingInput>>({});
   const [reservation, setReservation] = useState<PreparedReservation | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const idempotencyKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchServerPaymentConfig().then((cfg) => {
+      if (active && cfg) setServerConfig(cfg);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isLiveCashfreeEnabled = Boolean(
+    serverConfig?.provider === 'cashfree' && serverConfig.checkoutEnabled
+  );
+  const effectiveMessage = serverConfig?.message ?? fallbackGatewayStatus.message;
 
   useEffect(() => {
     if (categories.length === 0) return;
@@ -59,9 +95,20 @@ export function TicketPage() {
     ? Math.max(1, Math.min(selectedCategory.maxPerOrder, selectedCategory.availableQuantity))
     : 1;
 
+  const convenienceFeeConfig = useMemo(
+    () => normalizeConvenienceFeeConfig(event?.convenienceFee),
+    [event?.convenienceFee]
+  );
+
   const summary = useMemo(
-    () => calculateTicketOrder(categories, booking.categoryId, booking.quantity),
-    [categories, booking.categoryId, booking.quantity]
+    () =>
+      calculateTicketOrder(
+        categories,
+        booking.categoryId,
+        booking.quantity,
+        convenienceFeeConfig
+      ),
+    [categories, booking.categoryId, booking.quantity, convenienceFeeConfig]
   );
 
   const handleSelectCategory = (categoryId: string) => {
@@ -75,6 +122,8 @@ export function TicketPage() {
       quantity: Math.max(1, Math.min(prev.quantity, nextMax)),
     }));
     setReservation(null);
+    setCheckoutError(null);
+    idempotencyKeyRef.current = null;
   };
 
   const handleStepQuantity = (delta: number) => {
@@ -83,6 +132,8 @@ export function TicketPage() {
       quantity: Math.max(1, Math.min(maxAllowedForTier, prev.quantity + delta)),
     }));
     setReservation(null);
+    setCheckoutError(null);
+    idempotencyKeyRef.current = null;
   };
 
   const updateAttendeeField = (
@@ -90,6 +141,8 @@ export function TicketPage() {
     value: string
   ) => {
     setBooking((prev) => ({ ...prev, [field]: value }));
+    idempotencyKeyRef.current = null;
+    setCheckoutError(null);
     setErrors((prev) => {
       if (!prev[field]) return prev;
       const next = { ...prev };
@@ -98,7 +151,7 @@ export function TicketPage() {
     });
   };
 
-  const handleCheckoutIntent = (formEvent: React.FormEvent<HTMLFormElement>) => {
+  const handleCheckoutIntent = async (formEvent: React.FormEvent<HTMLFormElement>) => {
     formEvent.preventDefault();
     const validationErrors = validateTicketBooking(booking, categories);
     if (Object.keys(validationErrors).length > 0 || !summary) {
@@ -106,19 +159,91 @@ export function TicketPage() {
       return;
     }
 
-    const intent = buildProviderNeutralOrderIntent(
-      event.id,
-      booking,
-      summary,
-      gatewayStatus.provider
-    );
-    setReservation({
-      referenceId: createReferenceCode('CHN-TKT'),
-      intent,
-      categoryName: summary.categoryName,
-      subtotalInr: summary.subtotalInr,
-    });
     setErrors({});
+    setCheckoutError(null);
+
+    if (!isLiveCashfreeEnabled || !serverConfig) {
+      const intent = buildProviderNeutralOrderIntent(
+        event.id,
+        booking,
+        summary,
+        serverConfig?.provider ?? fallbackGatewayStatus.provider
+      );
+      setReservation({
+        referenceId: createReferenceCode('CHN-TKT'),
+        intent,
+        categoryName: summary.categoryName,
+        subtotalInr: summary.subtotalInr,
+        convenienceFeeInr: summary.convenienceFeeInr ?? 0,
+        totalAmountInr: summary.totalAmountInr ?? summary.subtotalInr,
+      });
+      return;
+    }
+
+    setCheckoutBusy(true);
+    try {
+      if (!idempotencyKeyRef.current) {
+        const rand =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+        idempotencyKeyRef.current = `chk_${rand}`;
+      }
+
+      const response = await fetch(resolveApiUrl('/api/tickets/create-order'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKeyRef.current,
+        },
+        body: JSON.stringify({
+          eventId: event.id,
+          categoryId: booking.categoryId,
+          quantity: booking.quantity,
+          attendeeName: booking.attendeeName.trim(),
+          attendeeEmail: booking.attendeeEmail.trim(),
+          attendeePhone: booking.attendeePhone.trim(),
+          idempotencyKey: idempotencyKeyRef.current,
+        }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        orderId?: string;
+        referenceId?: string;
+        paymentSessionId?: string;
+        environment?: 'sandbox' | 'production';
+        statusToken?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.ok || !data.orderId || !data.paymentSessionId || !data.statusToken) {
+        throw new Error(data.error || 'Unable to start Cashfree checkout.');
+      }
+
+      saveTicketSession({
+        orderId: data.orderId,
+        referenceId: data.referenceId || data.orderId,
+        statusToken: data.statusToken,
+      });
+
+      await openCashfreeCheckout({
+        paymentSessionId: data.paymentSessionId,
+        environment: data.environment ?? serverConfig.environment,
+        redirectTarget: '_modal',
+      });
+
+      // Always navigate to status page for strict server-side Cashfree verification
+      navigate(`/ticket/status?order_id=${encodeURIComponent(data.orderId)}`);
+    } catch (err) {
+      setCheckoutError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to initialize payment checkout. Please try again.'
+      );
+    } finally {
+      setCheckoutBusy(false);
+    }
   };
 
   if (!hasPublishedEvent || !selectedCategory) {
@@ -403,29 +528,87 @@ export function TicketPage() {
               {/* Order Summary Box */}
               {summary ? (
                 <div className="mt-8 border border-[#262626] bg-[#0E0E0E] p-6">
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="text-[#999999]">
-                      {summary.categoryName} × {summary.quantity}
-                    </span>
-                    <span
-                      data-testid="ticket-order-total"
-                      className="font-mono text-lg font-medium tabular-nums text-[#F5F5F5]"
-                    >
-                      {formatInr(summary.subtotalInr)}
-                    </span>
-                  </div>
+                  <dl className="space-y-2.5 text-sm">
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="text-[#999999]">Ticket Category</dt>
+                      <dd className="text-[#F5F5F5]" data-testid="ticket-summary-category">
+                        {summary.categoryName}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="text-[#999999]">Quantity</dt>
+                      <dd className="font-mono tabular-nums text-[#F5F5F5]" data-testid="ticket-summary-quantity">
+                        {summary.quantity}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="text-[#999999]">Individual Ticket Price</dt>
+                      <dd className="font-mono tabular-nums text-[#F5F5F5]" data-testid="ticket-summary-unit-price">
+                        {formatInr(summary.unitPriceInr)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="text-[#999999]">Subtotal</dt>
+                      <dd className="font-mono tabular-nums text-[#F5F5F5]" data-testid="ticket-summary-subtotal">
+                        {formatInr(summary.subtotalInr)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="text-[#999999]">
+                        Convenience Fee{' '}
+                        <span className="font-mono text-[11px] text-[#777777]">
+                          ({formatConvenienceFeeLabel(convenienceFeeConfig)})
+                        </span>
+                      </dt>
+                      <dd className="font-mono tabular-nums text-[#F5F5F5]" data-testid="ticket-summary-fee">
+                        {formatInr(summary.convenienceFeeInr ?? 0)}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-4 border-t border-[#262626] pt-3">
+                      <dt className="font-mono text-xs tracking-[0.14em] text-[#CCCCCC] uppercase">
+                        Total Payable
+                      </dt>
+                      <dd
+                        data-testid="ticket-order-total"
+                        className="font-mono text-xl font-medium tabular-nums text-[#F5F5F5]"
+                      >
+                        {formatInr(summary.totalAmountInr ?? summary.subtotalInr)}
+                      </dd>
+                    </div>
+                  </dl>
 
                   <div className="mt-4 flex items-start gap-2.5 border-t border-[#222222] pt-4 text-xs text-[#888888]">
                     <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#CCCCCC]" aria-hidden="true" />
-                    <p>{gatewayStatus.message}</p>
+                    <p>
+                      {effectiveMessage}
+                      {isLiveCashfreeEnabled && serverConfig?.environment === 'sandbox'
+                        ? ' Test mode only.'
+                        : ''}
+                    </p>
                   </div>
+
+                  {checkoutError ? (
+                    <p
+                      role="alert"
+                      className="mt-4 border border-[#3A3A3A] bg-[#141414] px-4 py-3 text-xs text-[#F5F5F5]"
+                    >
+                      {checkoutError}
+                    </p>
+                  ) : null}
 
                   <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <button
                       type="submit"
-                      className="inline-flex min-h-[48px] items-center justify-center bg-[#F5F5F5] px-7 py-3 text-xs font-semibold tracking-[0.16em] text-[#0A0A0A] uppercase whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
+                      disabled={checkoutBusy}
+                      className="inline-flex min-h-[48px] items-center justify-center bg-[#F5F5F5] px-7 py-3 text-xs font-semibold tracking-[0.16em] text-[#0A0A0A] uppercase whitespace-nowrap shrink-0 transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
-                      Proceed to Checkout
+                      {checkoutBusy
+                        ? 'Opening Checkout...'
+                        : isLiveCashfreeEnabled
+                          ? serverConfig?.environment === 'sandbox'
+                            ? 'Pay via Cashfree (Sandbox)'
+                            : 'Proceed to Payment'
+                          : 'Proceed to Checkout'}
                     </button>
 
                     <p className="text-[11px] text-[#777777]">
@@ -464,9 +647,21 @@ export function TicketPage() {
                   </div>
                   <p className="mt-3 text-sm leading-relaxed text-[#CCCCCC]">
                     Prepared for <span className="text-[#F5F5F5]">{reservation.intent.attendeeName}</span>{' '}
-                    — {reservation.intent.quantity} × {reservation.categoryName} (
+                    — {reservation.intent.quantity} × {reservation.categoryName} (Subtotal{' '}
                     <span className="font-mono tabular-nums text-[#F5F5F5]">
                       {formatInr(reservation.subtotalInr)}
+                    </span>
+                    {reservation.convenienceFeeInr > 0 ? (
+                      <>
+                        {' '}+ Convenience Fee{' '}
+                        <span className="font-mono tabular-nums text-[#F5F5F5]">
+                          {formatInr(reservation.convenienceFeeInr)}
+                        </span>
+                      </>
+                    ) : null}{' '}
+                    = Total{' '}
+                    <span className="font-mono tabular-nums text-[#F5F5F5]">
+                      {formatInr(reservation.totalAmountInr)}
                     </span>
                     ).
                   </p>

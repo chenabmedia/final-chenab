@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import type { TicketCategory } from '../types/domain';
+import type { ConvenienceFeeConfig, TicketCategory } from '../types/domain';
+import {
+  calculateTicketPricingPaise,
+  normalizeConvenienceFeeConfig,
+  type ConvenienceFeeApplication,
+  type ConvenienceFeeType,
+} from '../lib/ticketPricing';
 import type {
   PaymentTransactionStatus,
   TicketOrderStatus,
@@ -82,15 +88,26 @@ export function normalizeIdempotencyKey(raw: string): string {
 export interface AuthoritativeTicketTotal {
   category: TicketCategory;
   unitPriceInr: number;
+  unitPricePaise: number;
   quantity: number;
+  subtotalInr: number;
+  subtotalPaise: number;
+  convenienceFeeEnabled: boolean;
+  convenienceFeeType: ConvenienceFeeType;
+  convenienceFeeApplication: ConvenienceFeeApplication;
+  convenienceFeeValue: number;
+  convenienceFeeInr: number;
+  convenienceFeePaise: number;
   totalAmountInr: number;
+  totalAmountPaise: number;
   amountSubunitsPaise: number;
 }
 
 export function computeAuthoritativeTicketTotal(
   categories: TicketCategory[],
   categoryId: string,
-  quantity: number
+  quantity: number,
+  feeConfig?: ConvenienceFeeConfig | null
 ): AuthoritativeTicketTotal {
   if (!Number.isInteger(quantity) || quantity < 1) {
     throw new PaymentPreparationError(
@@ -125,8 +142,8 @@ export function computeAuthoritativeTicketTotal(
     );
   }
 
-  const unitPriceInr = Math.round(Number(category.priceInr));
-  if (!Number.isFinite(unitPriceInr) || unitPriceInr <= 0) {
+  const rawUnitPrice = Number(category.priceInr);
+  if (!Number.isFinite(rawUnitPrice) || rawUnitPrice <= 0) {
     throw new PaymentPreparationError(
       'INVALID_TICKET_PRICE',
       'Server ticket pricing configuration is invalid.',
@@ -134,13 +151,36 @@ export function computeAuthoritativeTicketTotal(
     );
   }
 
-  const totalAmountInr = unitPriceInr * quantity;
+  const breakdown = calculateTicketPricingPaise({
+    unitPriceInr: rawUnitPrice,
+    quantity,
+    feeConfig,
+  });
+
+  if (breakdown.totalAmountPaise <= 0) {
+    throw new PaymentPreparationError(
+      'INVALID_TICKET_PRICE',
+      'Calculated ticket total must be greater than zero.',
+      500
+    );
+  }
+
   return {
     category,
-    unitPriceInr,
-    quantity,
-    totalAmountInr,
-    amountSubunitsPaise: totalAmountInr * 100,
+    unitPriceInr: breakdown.unitPriceInr,
+    unitPricePaise: breakdown.unitPricePaise,
+    quantity: breakdown.quantity,
+    subtotalInr: breakdown.subtotalInr,
+    subtotalPaise: breakdown.subtotalPaise,
+    convenienceFeeEnabled: breakdown.convenienceFeeEnabled,
+    convenienceFeeType: breakdown.convenienceFeeType,
+    convenienceFeeApplication: breakdown.convenienceFeeApplication,
+    convenienceFeeValue: breakdown.convenienceFeeValue,
+    convenienceFeeInr: breakdown.convenienceFeeInr,
+    convenienceFeePaise: breakdown.convenienceFeePaise,
+    totalAmountInr: breakdown.totalAmountInr,
+    totalAmountPaise: breakdown.totalAmountPaise,
+    amountSubunitsPaise: breakdown.totalAmountPaise,
   };
 }
 
@@ -239,6 +279,13 @@ export interface PreparedTicketOrderResult {
   idempotentReplay: boolean;
   orderId: string;
   transactionId: string;
+  unitPriceInr: number;
+  subtotalInr: number;
+  convenienceFeeEnabled: boolean;
+  convenienceFeeType: ConvenienceFeeType;
+  convenienceFeeApplication: ConvenienceFeeApplication;
+  convenienceFeeValue: number;
+  convenienceFeeInr: number;
   totalAmountInr: number;
   amountSubunitsPaise: number;
   orderStatus: TicketOrderStatus;
@@ -276,13 +323,26 @@ export async function prepareTicketOrderWithInventoryTransaction(
 
     if (existingOrderSnap.exists) {
       const existingData = existingOrderSnap.data() ?? {};
-      const existingTotal = Number(existingData.totalAmountInr ?? 0);
+      const existingTotalPaise =
+        typeof existingData.totalAmountPaise === 'number' && Number.isInteger(existingData.totalAmountPaise)
+          ? existingData.totalAmountPaise
+          : Math.round(Number(existingData.totalAmountInr ?? 0) * 100);
+      const existingTotal = existingTotalPaise / 100;
       return {
         idempotentReplay: true,
         orderId: orderDocId,
         transactionId: String(existingData.paymentTransactionId ?? txDocId),
+        unitPriceInr: Number(existingData.unitPriceInr ?? 0),
+        subtotalInr: Number(existingData.subtotalInr ?? existingTotal),
+        convenienceFeeEnabled: Boolean(existingData.convenienceFeeEnabled ?? false),
+        convenienceFeeType:
+          existingData.convenienceFeeType === 'percentage' ? 'percentage' : 'fixed',
+        convenienceFeeApplication:
+          existingData.convenienceFeeApplication === 'per_booking' ? 'per_booking' : 'per_ticket',
+        convenienceFeeValue: Number(existingData.convenienceFeeValue ?? 0),
+        convenienceFeeInr: Number(existingData.convenienceFeeInr ?? 0),
         totalAmountInr: existingTotal,
-        amountSubunitsPaise: existingTotal * 100,
+        amountSubunitsPaise: existingTotalPaise,
         orderStatus: (existingData.status as TicketOrderStatus) ?? 'pending',
         paymentStatus: (existingData.paymentStatus as PaymentTransactionStatus) ?? 'pending',
       };
@@ -295,7 +355,9 @@ export async function prepareTicketOrderWithInventoryTransaction(
       | {
           id?: string;
           title?: string;
+          showStatus?: string;
           categories?: TicketCategory[];
+          convenienceFee?: ConvenienceFeeConfig;
         }
       | undefined;
 
@@ -307,10 +369,20 @@ export async function prepareTicketOrderWithInventoryTransaction(
       );
     }
 
+    if (ticketedEvent.showStatus === 'Archive') {
+      throw new PaymentPreparationError(
+        'TICKETED_EVENT_ARCHIVED',
+        'This show has been archived and is no longer accepting ticket bookings.',
+        409
+      );
+    }
+
+    const normalizedFeeConfig = normalizeConvenienceFeeConfig(ticketedEvent.convenienceFee);
     const authoritative = computeAuthoritativeTicketTotal(
       ticketedEvent.categories,
       input.categoryId,
-      input.quantity
+      input.quantity,
+      normalizedFeeConfig
     );
 
     const updatedCategories = ticketedEvent.categories.map((cat) =>
@@ -341,7 +413,17 @@ export async function prepareTicketOrderWithInventoryTransaction(
       categoryName: authoritative.category.name,
       quantity: authoritative.quantity,
       unitPriceInr: authoritative.unitPriceInr,
+      unitPricePaise: authoritative.unitPricePaise,
+      subtotalInr: authoritative.subtotalInr,
+      subtotalPaise: authoritative.subtotalPaise,
+      convenienceFeeEnabled: authoritative.convenienceFeeEnabled,
+      convenienceFeeType: authoritative.convenienceFeeType,
+      convenienceFeeApplication: authoritative.convenienceFeeApplication,
+      convenienceFeeValue: authoritative.convenienceFeeValue,
+      convenienceFeeInr: authoritative.convenienceFeeInr,
+      convenienceFeePaise: authoritative.convenienceFeePaise,
       totalAmountInr: authoritative.totalAmountInr,
+      totalAmountPaise: authoritative.totalAmountPaise,
       currency: 'INR',
       attendeeName,
       attendeeEmail,
@@ -361,7 +443,12 @@ export async function prepareTicketOrderWithInventoryTransaction(
       provider,
       providerOrderId: '',
       providerPaymentId: '',
+      ticketSubtotalInr: authoritative.subtotalInr,
+      ticketSubtotalPaise: authoritative.subtotalPaise,
+      convenienceFeeInr: authoritative.convenienceFeeInr,
+      convenienceFeePaise: authoritative.convenienceFeePaise,
       amountInr: authoritative.totalAmountInr,
+      amountPaise: authoritative.totalAmountPaise,
       currency: 'INR',
       status: 'pending',
       reconciliationStatus: 'unreconciled',
@@ -378,7 +465,7 @@ export async function prepareTicketOrderWithInventoryTransaction(
       actorUid: 'system',
       actorEmail: 'system@chenabmedia.in',
       actorRole: 'system',
-      summary: `Prepared order ${input.orderReferenceId} (${authoritative.quantity}x ${authoritative.category.name})`,
+      summary: `Prepared order ${input.orderReferenceId} (${authoritative.quantity}x ${authoritative.category.name}, subtotal INR ${authoritative.subtotalInr}, fee INR ${authoritative.convenienceFeeInr}, total INR ${authoritative.totalAmountInr})`,
       createdAt: nowIso,
     });
 
@@ -386,6 +473,13 @@ export async function prepareTicketOrderWithInventoryTransaction(
       idempotentReplay: false,
       orderId: orderDocId,
       transactionId: txDocId,
+      unitPriceInr: authoritative.unitPriceInr,
+      subtotalInr: authoritative.subtotalInr,
+      convenienceFeeEnabled: authoritative.convenienceFeeEnabled,
+      convenienceFeeType: authoritative.convenienceFeeType,
+      convenienceFeeApplication: authoritative.convenienceFeeApplication,
+      convenienceFeeValue: authoritative.convenienceFeeValue,
+      convenienceFeeInr: authoritative.convenienceFeeInr,
       totalAmountInr: authoritative.totalAmountInr,
       amountSubunitsPaise: authoritative.amountSubunitsPaise,
       orderStatus: 'pending',
@@ -428,8 +522,11 @@ export async function reconcileVerifiedWebhookTransaction(
     const orderData = orderSnap.data() ?? {};
     const txData = txSnap.data() ?? {};
 
-    const expectedAmountInr = Math.round(Number(txData.amountInr ?? 0));
-    if (expectedAmountInr * 100 !== input.expectedAmountSubunitsPaise) {
+    const expectedAmountPaise =
+      typeof txData.amountPaise === 'number' && Number.isInteger(txData.amountPaise)
+        ? txData.amountPaise
+        : Math.round(Number(txData.amountInr ?? 0) * 100);
+    if (expectedAmountPaise !== Math.round(input.expectedAmountSubunitsPaise)) {
       throw new PaymentPreparationError(
         'WEBHOOK_AMOUNT_MISMATCH',
         'Webhook payment amount does not match authoritative server order total.',

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
+import { submitDemoViaBackendApi } from '../lib/adminApi';
 import { submitDemoToFirestore } from '../lib/firestoreClient';
 import { Link } from '../lib/router';
 import {
@@ -71,7 +72,29 @@ export function SubmitDemoPage() {
 
     setSubmitting(true);
     try {
-      await submitDemoToFirestore(record);
+      let persisted = false;
+      try {
+        const res = await submitDemoViaBackendApi({
+          referenceId: record.referenceId,
+          artistName: record.artistName,
+          email: record.email,
+          location: record.location,
+          projectTitle: record.projectTitle,
+          streamingLink: record.streamingLink,
+          genreOrStyle: record.genreOrStyle,
+          notes: record.notes,
+          rightsConfirmed: true,
+          submittedAt: record.submittedAt,
+        });
+        persisted = res.firestoreSynced;
+      } catch {
+        // Fallback below persists directly to Firestore if backend API is temporarily unreachable
+      }
+
+      if (!persisted) {
+        await submitDemoToFirestore(record);
+      }
+
       setSubmissions((prev) => [record, ...prev]);
       setForm(INITIAL_FORM);
       setErrors({});

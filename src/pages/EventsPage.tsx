@@ -3,6 +3,7 @@ import { ArrowRight } from 'lucide-react';
 import { MediaFrame } from '../components/MediaFrame';
 import { PageHeader } from '../components/PageHeader';
 import { useCms } from '../lib/cmsContext';
+import { getCombinedDisplayEvents } from '../lib/cmsShowHelpers';
 import { Link } from '../lib/router';
 import type { EventStatus } from '../types/domain';
 
@@ -17,11 +18,12 @@ export function EventsPage() {
   const { cms } = useCms();
   const [statusFilter, setStatusFilter] = useState<'All' | EventStatus>('All');
 
-  const featuredEvent = cms.events[0];
+  const displayEvents = getCombinedDisplayEvents(cms);
+  const featuredEvent = displayEvents[0];
   const visibleEvents =
     statusFilter === 'All'
-      ? cms.events
-      : cms.events.filter((eventItem) => eventItem.status === statusFilter);
+      ? displayEvents
+      : displayEvents.filter((eventItem) => eventItem.status === statusFilter);
 
   return (
     <>
@@ -30,8 +32,8 @@ export function EventsPage() {
         title="Events"
         description="Concerts, showcases, and listening sessions presented by CHENAB Media."
         meta={
-          cms.events.length > 0
-            ? `${cms.events.length} scheduled ${cms.events.length === 1 ? 'event' : 'events'}`
+          displayEvents.length > 0
+            ? `${displayEvents.length} scheduled ${displayEvents.length === 1 ? 'event' : 'events'}`
             : 'No upcoming shows scheduled'
         }
       />
@@ -172,7 +174,7 @@ export function EventsPage() {
                 </article>
               ))}
             </div>
-          ) : cms.events.length === 0 ? (
+          ) : displayEvents.length === 0 ? (
             <div className="pt-10">
               <p className="font-display text-xl font-medium text-[#F5F5F5]">
                 No upcoming events scheduled.

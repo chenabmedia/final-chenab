@@ -253,6 +253,16 @@ service cloud.firestore {
         isSafeNavPath(promo.linkPath);
     }
 
+    function isValidConvenienceFee(cf) {
+      return cf is map &&
+        cf.keys().hasOnly(['enabled', 'type', 'value', 'application']) &&
+        cf.enabled is bool &&
+        cf.type in ['fixed', 'percentage'] &&
+        cf.value is number && cf.value >= 0 &&
+        ((cf.type == 'percentage' && cf.value <= 100) || (cf.type == 'fixed' && cf.value <= 10000)) &&
+        cf.application in ['per_ticket', 'per_booking'];
+    }
+
     function isValidTicketedEvent(te) {
       return te is map &&
         te.keys().hasOnly([
@@ -260,7 +270,7 @@ service cloud.firestore {
           'date', 'doorsOpen',
           'venueName', 'venueAddress', 'ageRestriction',
           'posterImage', 'posterMediaId', 'bookingNotes',
-          'categories', 'isSamplePlaceholder'
+          'categories', 'convenienceFee', 'isSamplePlaceholder'
         ]) &&
         isOptString(te, 'id', 128) &&
         isOptString(te, 'title', 180) &&
@@ -277,6 +287,7 @@ service cloud.firestore {
         isOptString(te, 'posterMediaId', 128) &&
         (!('bookingNotes' in te) || (te.bookingNotes is list && te.bookingNotes.size() <= 20)) &&
         (!('categories' in te) || (te.categories is list && te.categories.size() <= 20)) &&
+        (!('convenienceFee' in te) || isValidConvenienceFee(te.convenienceFee)) &&
         (!('isSamplePlaceholder' in te) || te.isSamplePlaceholder is bool);
     }
 
@@ -695,16 +706,26 @@ service cloud.firestore {
         isAdminOrSuper() &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'reconciliationStatus', 'refundReferenceId',
-          'refundReason', 'refundNotes', 'updatedAt', 'updatedBy'
+          'refundReason', 'refundNotes', 'cashfreeProcessingFeeInr',
+          'netSettlementInr', 'updatedAt', 'updatedBy'
         ]) &&
         (incoming().status == existing().status || incoming().status in ['refund_requested', 'refunded']) &&
         incoming().reconciliationStatus in ['unreconciled', 'matched', 'mismatch', 'resolved'] &&
         isOptString(incoming(), 'refundReferenceId', 128) &&
         isOptString(incoming(), 'refundReason', 500) &&
         isOptString(incoming(), 'refundNotes', 1000) &&
+        (!('cashfreeProcessingFeeInr' in incoming()) || (incoming().cashfreeProcessingFeeInr is number && incoming().cashfreeProcessingFeeInr >= 0 && incoming().cashfreeProcessingFeeInr <= 1000000)) &&
+        (!('netSettlementInr' in incoming()) || (incoming().netSettlementInr is number && incoming().netSettlementInr >= 0 && incoming().netSettlementInr <= 1000000)) &&
         isReqString(incoming(), 'updatedBy', 1, 128) &&
         incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // Issued Tickets: hashed QR tokens only; read restricted to verified admins, writes strictly backend Admin SDK
+    match /issuedTickets/{ticketId} {
+      allow get: if isVerifiedUser() && isValidId(ticketId) && isActiveAdmin();
+      allow list: if isVerifiedUser() && isActiveAdmin();
+      allow create, update, delete: if false;
     }
   }
 }

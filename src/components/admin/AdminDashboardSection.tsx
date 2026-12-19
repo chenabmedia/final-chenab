@@ -9,6 +9,7 @@ import {
   Ticket,
   Users,
 } from 'lucide-react';
+import { getEventsAndShowsSummary } from '../../lib/cmsShowHelpers';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type {
   AdminAccount,
@@ -65,9 +66,7 @@ export function AdminDashboardSection({
   const publishedArtistCount = draftCms.artists.filter(
     (a) => a.publishStatus === 'published'
   ).length;
-  const publishedEventCount = draftCms.events.filter(
-    (e) => e.publishStatus === 'published'
-  ).length;
+  const eventsSummary = getEventsAndShowsSummary(draftCms);
   const newDemoCount = demoSubmissions.filter((d) => d.reviewStatus === 'new').length;
   const pendingTicketsCount = ticketOrders.filter(
     (o) => o.status === 'pending' || o.status === 'confirmed'
@@ -98,9 +97,11 @@ export function AdminDashboardSection({
       icon: Users,
     },
     {
-      label: 'Events',
-      value: String(draftCms.events.length),
-      detail: `${publishedEventCount} published · ${draftCms.ticketedEvent.categories.length} ticket tiers`,
+      label: 'Events & Shows',
+      value: String(eventsSummary.totalCount),
+      detail: eventsSummary.hasShow
+        ? `${eventsSummary.publishedEventCount} live events · ${eventsSummary.isShowArchived ? '1 archived show' : '1 live show'} · ${eventsSummary.ticketTierCount} tiers`
+        : `${eventsSummary.publishedEventCount} published events · ${eventsSummary.ticketTierCount} ticket tiers`,
       tab: 'events',
       icon: Calendar,
     },

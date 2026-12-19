@@ -195,6 +195,30 @@ export interface DemoSubmissionEntry extends DemoSubmissionInput {
   createdAt: string;
 }
 
+export type IssuedTicketStatus = 'valid' | 'checked_in' | 'cancelled' | 'refunded';
+
+export interface IssuedTicketRecord {
+  id: string;
+  orderId: string;
+  orderReferenceId: string;
+  paymentTransactionId: string;
+  eventId: string;
+  eventTitle: string;
+  eventDate?: string;
+  venueName?: string;
+  categoryId: string;
+  categoryName: string;
+  seatNumber: number;
+  attendeeName: string;
+  attendeeEmail: string;
+  status: IssuedTicketStatus;
+  checkedInAt?: string;
+  checkedInBy?: string;
+  refundedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TicketOrderRecord {
   id: string;
   referenceId: string;
@@ -205,7 +229,17 @@ export interface TicketOrderRecord {
   categoryName: string;
   quantity: number;
   unitPriceInr: number;
+  unitPricePaise?: number;
+  subtotalInr?: number;
+  subtotalPaise?: number;
+  convenienceFeeEnabled?: boolean;
+  convenienceFeeType?: 'fixed' | 'percentage';
+  convenienceFeeApplication?: 'per_ticket' | 'per_booking';
+  convenienceFeeValue?: number;
+  convenienceFeeInr?: number;
+  convenienceFeePaise?: number;
   totalAmountInr: number;
+  totalAmountPaise?: number;
   currency: 'INR';
   attendeeName: string;
   attendeeEmail: string;
@@ -213,6 +247,17 @@ export interface TicketOrderRecord {
   status: TicketOrderStatus;
   paymentStatus: PaymentTransactionStatus;
   paymentTransactionId?: string;
+  paymentSessionId?: string;
+  provider?: string;
+  providerOrderId?: string;
+  providerPaymentId?: string;
+  reservationExpiresAt?: string;
+  inventoryReleased?: boolean;
+  ticketIds?: string[];
+  emailSentAt?: string;
+  emailMessageId?: string;
+  emailDeliveryStatus?: 'pending' | 'sent' | 'failed' | 'skipped';
+  failureReason?: string;
   internalNotes?: string;
   createdAt: string;
   updatedAt: string;
@@ -226,13 +271,26 @@ export interface PaymentTransactionRecord {
   provider: string;
   providerOrderId: string;
   providerPaymentId: string;
+  paymentSessionId?: string;
+  cashfreeEnv?: 'sandbox' | 'production';
+  ticketSubtotalInr?: number;
+  ticketSubtotalPaise?: number;
+  convenienceFeeInr?: number;
+  convenienceFeePaise?: number;
   amountInr: number;
+  amountPaise?: number;
+  cashfreeProcessingFeeInr?: number;
+  netSettlementInr?: number;
   currency: 'INR';
   status: PaymentTransactionStatus;
   reconciliationStatus: PaymentReconciliationStatus;
   refundReferenceId?: string;
+  refundStatus?: string;
+  refundAmountInr?: number;
   refundReason?: string;
   refundNotes?: string;
+  lastVerifiedAt?: string;
+  failureReason?: string;
   customerEmail: string;
   createdAt: string;
   updatedAt: string;

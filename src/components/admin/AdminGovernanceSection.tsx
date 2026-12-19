@@ -44,6 +44,7 @@ export function AdminGovernanceSection({
   const [demoSearch, setDemoSearch] = useState('');
   const [auditSearch, setAuditSearch] = useState('');
   const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
+  const [notifyArtistEmail, setNotifyArtistEmail] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,13 +93,22 @@ export function AdminGovernanceSection({
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
       const notes = draftNotes[item.id] ?? item.reviewerNotes ?? '';
-      await reviewDemoSubmission(token, actor, {
+      const sendEmail =
+        notifyArtistEmail[item.id] === true &&
+        (nextStatus === 'shortlisted' || nextStatus === 'archived');
+      const updateRes = await reviewDemoSubmission(token, actor, {
         id: item.id,
         reviewStatus: nextStatus,
         reviewerNotes: notes,
+        sendEmail,
       });
       await onRefreshWorkspace();
-      setNotice(`Updated ${item.referenceId} to "${nextStatus}".`);
+      const emailSuffix = sendEmail
+        ? updateRes.emailSent
+          ? ' Artist email sent.'
+          : ` Email not sent${updateRes.emailReason ? ` (${updateRes.emailReason})` : ''}.`
+        : '';
+      setNotice(`Updated ${item.referenceId} to "${nextStatus}".${emailSuffix}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update demo submission.');
     } finally {
@@ -349,8 +359,22 @@ export function AdminGovernanceSection({
                           setDraftNotes((prev) => ({ ...prev, [item.id]: event.target.value }))
                         }
                         placeholder="Add private listening notes..."
-                        className="mt-1.5 h-9 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5] placeholder:text-[#5E5E5E] focus:border-[#F5F5F5] focus:outline-none"
+                        className="mt-1.5 h-9 w-full rounded-lg border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5] placeholder:text-[#5E5E5E] focus:border-[#F5F5F5] focus:outline-none"
                       />
+                      <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-[11px] text-[#AAAAAA]">
+                        <input
+                          type="checkbox"
+                          checked={notifyArtistEmail[item.id] === true}
+                          onChange={(event) =>
+                            setNotifyArtistEmail((prev) => ({
+                              ...prev,
+                              [item.id]: event.target.checked,
+                            }))
+                          }
+                          className="h-3.5 w-3.5 rounded border-[#444444] bg-[#0A0A0A] accent-[#F5F5F5]"
+                        />
+                        <span>Email artist update when selecting Shortlisted or Archived (Decline)</span>
+                      </label>
                     </div>
                     <div className="flex flex-wrap items-end gap-2 lg:col-span-5 lg:justify-end">
                       {DEMO_STATUSES.map((status) => (

@@ -96,11 +96,22 @@ test('computeAuthoritativeTicketTotal computes exact total, enforces order limit
     },
   ];
 
-  const total = computeAuthoritativeTicketTotal(categories, 'cat-ga', 3);
+  const total = computeAuthoritativeTicketTotal(categories, 'cat-ga', 3, {
+    enabled: false,
+    type: 'fixed',
+    value: 0,
+    application: 'per_ticket',
+  });
   assert.equal(total.quantity, 3);
   assert.equal(total.unitPriceInr, 499);
   assert.equal(total.totalAmountInr, 499 * 3);
   assert.equal(total.amountSubunitsPaise, 499 * 3 * 100);
+
+  const totalWithDefaultFee = computeAuthoritativeTicketTotal(categories, 'cat-ga', 3);
+  assert.equal(totalWithDefaultFee.subtotalInr, 499 * 3);
+  assert.equal(totalWithDefaultFee.convenienceFeeInr, 30);
+  assert.equal(totalWithDefaultFee.totalAmountInr, 499 * 3 + 30);
+  assert.equal(totalWithDefaultFee.amountSubunitsPaise, (499 * 3 + 30) * 100);
 
   // Exceeds maxPerOrder (4)
   assert.throws(
@@ -173,6 +184,12 @@ test('prepareTicketOrderWithInventoryTransaction and reconcileVerifiedWebhookTra
           maxPerOrder: 5,
         },
       ],
+      convenienceFee: {
+        enabled: false,
+        type: 'fixed',
+        value: 0,
+        application: 'per_ticket',
+      },
     },
   });
 

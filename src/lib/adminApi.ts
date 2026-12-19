@@ -11,6 +11,7 @@ import type {
   CmsTicketedEvent,
   DemoReviewStatus,
   DemoSubmissionEntry,
+  IssuedTicketRecord,
   MediaCategory,
   MediaItem,
   MigrationDryRunReport,
@@ -23,10 +24,13 @@ import type {
   TicketOrderStatus,
 } from '../types/media';
 import {
+  archiveTicketedShowClient,
   deleteCmsEntityClient,
   deleteMediaRecordClient,
+  deleteTicketedShowClient,
   dryRunMigrationClient,
   fetchAdminWorkspaceClient,
+  inspectShowDependentRecordsClient,
   migrateRecordsNonDestructiveClient,
   saveCmsClient,
   saveCmsEntityClient,
@@ -39,6 +43,7 @@ import {
   updateTicketOrderClient,
   type ClientAdminActor,
 } from './firestoreClient';
+import type { ShowDependentRecordsSummary } from './cmsShowHelpers';
 import { ApiConfigurationError, resolveApiUrl } from './apiUrl';
 import type { FilteredMigrationPlan } from './migrationFilter';
 
@@ -519,6 +524,265 @@ export async function saveTicketedShowRecord(
   }
 }
 
+export class ShowDependenciesError extends Error {
+  public readonly code = 'SHOW_HAS_DEPENDENT_RECORDS';
+  public readonly dependencies: ShowDependentRecordsSummary;
+
+  constructor(message: string, dependencies: ShowDependentRecordsSummary) {
+    super(message);
+    this.name = 'ShowDependenciesError';
+    this.dependencies = dependencies;
+  }
+}
+
+export async function fetchTicketedShowDependencies(
+  token: string,
+  _actor: ClientAdminActor,
+  showId: string
+): Promise<ShowDependentRecordsSummary> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl(`/api/admin/cms/show/dependencies?showId=${encodeURIComponent(showId)}`),
+      {
+        method: 'GET',
+        headers: authHeaders(token),
+        cache: 'no-store',
+      },
+      { retryOnTransient: false }
+    );
+    const payload = await parseResponse<{
+      ok: boolean;
+      dependencies: ShowDependentRecordsSummary;
+    }>(response);
+    return payload.dependencies;
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return inspectShowDependentRecordsClient(showId);
+    }
+    throw error;
+  }
+}
+
+export async function archiveTicketedShowRecord(
+  token: string,
+  actor: ClientAdminActor
+): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/show/archive'),
+      {
+        method: 'POST',
+        headers: authHeaders(token),
+      },
+      { retryOnTransient: false }
+    );
+    const payload = await parseResponse<{
+      ok: boolean;
+      ticketedEvent: CmsTicketedEvent;
+      previousTitle?: string;
+    }>(response);
+    return {
+      ticketedEvent: payload.ticketedEvent,
+      previousTitle: payload.previousTitle || 'Live Show',
+    };
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return archiveTicketedShowClient({ actor });
+    }
+    throw error;
+  }
+}
+
+export async function deleteTicketedShowRecord(
+  token: string,
+  actor: ClientAdminActor
+): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/show'),
+      {
+        method: 'DELETE',
+        headers: authHeaders(token),
+      },
+      { retryOnTransient: false }
+    );
+    if (response.status === 409) {
+      const data = (await response.json().catch(() => ({}))) as {
+        code?: string;
+        error?: string;
+        dependencies?: ShowDependentRecordsSummary;
+      };
+      if (data.code === 'SHOW_HAS_DEPENDENT_RECORDS' && data.dependencies) {
+        throw new ShowDependenciesError(
+          data.error || 'This show has dependent ticket or payment records and cannot be permanently deleted.',
+          data.dependencies
+        );
+      }
+    }
+    const payload = await parseResponse<{
+      ok: boolean;
+      ticketedEvent: CmsTicketedEvent;
+      previousTitle?: string;
+    }>(response);
+    return {
+      ticketedEvent: payload.ticketedEvent,
+      previousTitle: payload.previousTitle || 'Live Show',
+    };
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return deleteTicketedShowClient({ actor });
+    }
+    throw error;
+  }
+}
+
+export type CleanupActionKind = 'delete' | 'archive' | 'skip';
+
+export interface ActiveEventsCleanupShowPlan {
+  target: 'ticketedEvent';
+  showIds: string[];
+  associatedEventId?: string;
+  title: string;
+  draftStatus?: string;
+  publishedStatus?: string;
+  action: CleanupActionKind;
+  reason: string;
+  dependencies: ShowDependentRecordsSummary;
+}
+
+export interface ActiveEventsCleanupEventPlan {
+  target: 'event';
+  id: string;
+  title: string;
+  publishStatus: string;
+  status: string;
+  action: CleanupActionKind;
+  reason: string;
+  dependencies: ShowDependentRecordsSummary;
+}
+
+export interface ActiveEventsCleanupPlan {
+  projectId: string;
+  databaseId: string;
+  generatedAt: string;
+  includeDrafts: boolean;
+  ticketedShow: ActiveEventsCleanupShowPlan | null;
+  events: ActiveEventsCleanupEventPlan[];
+  counts: {
+    showToDelete: number;
+    showToArchive: number;
+    eventsToDelete: number;
+    eventsToArchive: number;
+    eventsSkipped: number;
+    totalOrdersAffected: number;
+    totalPaymentsAffected: number;
+    totalIssuedTicketsAffected: number;
+    totalRefundsAffected: number;
+    totalCheckInsAffected: number;
+  };
+}
+
+export interface ActiveEventsCleanupActionResult {
+  target: 'ticketedEvent' | 'event';
+  id: string;
+  title: string;
+  action: 'deleted' | 'archived' | 'skipped';
+  previousStatus: string;
+  finalStatus: string;
+  reason?: string;
+  dependencies: ShowDependentRecordsSummary;
+}
+
+export interface ActiveEventsCleanupResult {
+  ok: boolean;
+  dryRun: boolean;
+  projectId: string;
+  databaseId: string;
+  executedAt: string;
+  plan: ActiveEventsCleanupPlan;
+  executed: ActiveEventsCleanupActionResult[];
+  summary: {
+    deleted: number;
+    archived: number;
+    skipped: number;
+    ordersPreserved: number;
+    paymentsPreserved: number;
+    issuedTicketsPreserved: number;
+    refundsPreserved: number;
+    checkInsPreserved: number;
+  };
+}
+
+/**
+ * Requests a read-only server-side preview of all active events & shows from Firebase Admin SDK.
+ * Never falls back to client SDK for bulk cleanup operations.
+ */
+export async function previewActiveEventsCleanupApi(
+  token: string,
+  params: { includeDrafts: boolean }
+): Promise<ActiveEventsCleanupPlan> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl('/api/admin/cms/events/cleanup/preview'),
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ includeDrafts: params.includeDrafts }),
+      cache: 'no-store',
+    },
+    { retryOnTransient: false }
+  );
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    plan?: ActiveEventsCleanupPlan;
+  };
+  if (!response.ok || !data.plan) {
+    throw new Error(data.error || `Cleanup preview failed (${response.status})`);
+  }
+  return data.plan;
+}
+
+/**
+ * Executes server-side idempotent cleanup against Firebase Admin SDK after explicit confirmation.
+ * Never falls back to client SDK for bulk cleanup operations.
+ */
+export async function applyActiveEventsCleanupApi(
+  token: string,
+  params: {
+    includeDrafts: boolean;
+    projectId: string;
+    confirmed: true;
+  }
+): Promise<ActiveEventsCleanupResult> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl('/api/admin/cms/events/cleanup/apply'),
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        includeDrafts: params.includeDrafts,
+        projectId: params.projectId,
+        confirmed: params.confirmed,
+      }),
+      cache: 'no-store',
+    },
+    { retryOnTransient: false }
+  );
+  const data = (await response.json().catch(() => ({}))) as Partial<ActiveEventsCleanupResult> & {
+    error?: string;
+  };
+  if (!response.ok || !data.executed) {
+    throw new Error(data.error || `Cleanup execution failed (${response.status})`);
+  }
+  return data as ActiveEventsCleanupResult;
+}
+
 export async function saveSiteContentRecord(
   token: string,
   actor: ClientAdminActor,
@@ -668,6 +932,19 @@ export async function deleteCmsEntityRecord(
       },
       { retryOnTransient: false }
     );
+    if (response.status === 409) {
+      const data = (await response.json().catch(() => ({}))) as {
+        code?: string;
+        error?: string;
+        dependencies?: ShowDependentRecordsSummary;
+      };
+      if (data.code === 'SHOW_HAS_DEPENDENT_RECORDS' && data.dependencies) {
+        throw new ShowDependenciesError(
+          data.error || 'This event has dependent ticket or payment records and cannot be permanently deleted.',
+          data.dependencies
+        );
+      }
+    }
     await parseResponse(response);
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
@@ -681,8 +958,8 @@ export async function deleteCmsEntityRecord(
 export async function reviewDemoSubmission(
   token: string,
   actor: ClientAdminActor,
-  params: { id: string; reviewStatus: DemoReviewStatus; reviewerNotes?: string }
-): Promise<void> {
+  params: { id: string; reviewStatus: DemoReviewStatus; reviewerNotes?: string; sendEmail?: boolean }
+): Promise<{ emailSent?: boolean; emailReason?: string }> {
   try {
     const response = await fetchWithTransientRetry(
       resolveApiUrl(`/api/admin/demos/${encodeURIComponent(params.id)}`),
@@ -695,15 +972,19 @@ export async function reviewDemoSubmission(
         body: JSON.stringify({
           reviewStatus: params.reviewStatus,
           reviewerNotes: params.reviewerNotes,
+          sendEmail: params.sendEmail === true,
         }),
       },
       { retryOnTransient: false }
     );
-    await parseResponse(response);
+    const data = await parseResponse<{ ok: boolean; emailSent?: boolean; emailReason?: string }>(
+      response
+    );
+    return { emailSent: data.emailSent, emailReason: data.emailReason };
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
       await updateDemoSubmissionClient({ ...params, actor });
-      return;
+      return { emailSent: false, emailReason: 'Email dispatch requires server-side Admin SDK.' };
     }
     throw error;
   }
@@ -750,6 +1031,8 @@ export async function updatePaymentTransactionRecord(
     refundReferenceId?: string;
     refundReason?: string;
     refundNotes?: string;
+    cashfreeProcessingFeeInr?: number;
+    netSettlementInr?: number;
   }
 ): Promise<void> {
   try {
@@ -767,6 +1050,8 @@ export async function updatePaymentTransactionRecord(
           refundReferenceId: params.refundReferenceId,
           refundReason: params.refundReason,
           refundNotes: params.refundNotes,
+          cashfreeProcessingFeeInr: params.cashfreeProcessingFeeInr,
+          netSettlementInr: params.netSettlementInr,
         }),
       },
       { retryOnTransient: false }
@@ -858,3 +1143,216 @@ export async function bootstrapSuperAdminAccount(
     throw error;
   }
 }
+
+export interface CashfreeRefundActionResponse {
+  ok: boolean;
+  refundId: string;
+  refundStatus: string;
+  paymentStatus: PaymentTransactionStatus;
+  orderStatus: TicketOrderStatus;
+  invalidatedTicketCount: number;
+}
+
+export async function initiateCashfreeRefund(
+  token: string,
+  params: { transactionId: string; refundAmountInr?: number; refundReason?: string }
+): Promise<CashfreeRefundActionResponse> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl(`/api/admin/payments/${encodeURIComponent(params.transactionId)}/refund`),
+    {
+      method: 'POST',
+      headers: {
+        ...authHeaders(token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...(params.refundAmountInr !== undefined
+          ? { refundAmountInr: params.refundAmountInr }
+          : {}),
+        ...(params.refundReason ? { refundReason: params.refundReason } : {}),
+      }),
+    },
+    { retryOnTransient: false }
+  );
+  return parseResponse<CashfreeRefundActionResponse>(response);
+}
+
+export async function syncCashfreeRefund(
+  token: string,
+  transactionId: string
+): Promise<CashfreeRefundActionResponse> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl(`/api/admin/payments/${encodeURIComponent(transactionId)}/sync-refund`),
+    {
+      method: 'POST',
+      headers: authHeaders(token),
+    },
+    { retryOnTransient: false }
+  );
+  return parseResponse<CashfreeRefundActionResponse>(response);
+}
+
+export interface QrVerifyResponse {
+  ok: boolean;
+  action?: 'verified' | 'checked_in';
+  code?: string;
+  error?: string;
+  ticket?: IssuedTicketRecord;
+}
+
+export async function verifyTicketQrCode(
+  token: string,
+  params: { qrToken: string; checkIn: boolean }
+): Promise<QrVerifyResponse> {
+  const response = await fetch(resolveApiUrl('/api/admin/tickets/verify-qr'), {
+    method: 'POST',
+    headers: {
+      ...authHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as QrVerifyResponse;
+  if (!response.ok) {
+    return {
+      ok: false,
+      code: payload.code,
+      error: payload.error || `Verification failed (${response.status}).`,
+      ticket: payload.ticket,
+    };
+  }
+  return payload;
+}
+
+export async function fetchIssuedTicketsForOrder(
+  token: string,
+  orderId: string
+): Promise<IssuedTicketRecord[]> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl(`/api/admin/tickets/${encodeURIComponent(orderId)}/issued`),
+    {
+      headers: authHeaders(token),
+      cache: 'no-store',
+    },
+    { retryOnTransient: true }
+  );
+  const data = await parseResponse<{ tickets: IssuedTicketRecord[] }>(response);
+  return Array.isArray(data.tickets) ? data.tickets : [];
+}
+
+export interface DemoSubmitApiResult {
+  ok: boolean;
+  id?: string;
+  referenceId?: string;
+  firestoreSynced: boolean;
+  internalEmailSent: boolean;
+  acknowledgementEmailSent: boolean;
+}
+
+export async function submitDemoViaBackendApi(payload: {
+  referenceId: string;
+  artistName: string;
+  email: string;
+  location: string;
+  projectTitle: string;
+  streamingLink: string;
+  genreOrStyle: string;
+  notes: string;
+  rightsConfirmed: boolean;
+  submittedAt: string;
+  alreadySaved?: boolean;
+}): Promise<DemoSubmitApiResult> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl('/api/demos/submit'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    { retryOnTransient: false }
+  );
+  const data = (await response.json().catch(() => ({}))) as Partial<DemoSubmitApiResult> & {
+    error?: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || `Failed to submit demo (${response.status}).`);
+  }
+  return {
+    ok: true,
+    id: data.id,
+    referenceId: data.referenceId,
+    firestoreSynced: data.firestoreSynced === true,
+    internalEmailSent: data.internalEmailSent === true,
+    acknowledgementEmailSent: data.acknowledgementEmailSent === true,
+  };
+}
+
+export interface GateOrderLookupMatch {
+  orderId: string;
+  referenceId: string;
+  eventTitle: string;
+  categoryName: string;
+  quantity: number;
+  attendeeName: string;
+  attendeeEmail: string;
+  attendeePhone: string;
+  orderStatus: string;
+  paymentStatus: string;
+  tickets: IssuedTicketRecord[];
+}
+
+export async function lookupGateBookingsByPhoneApi(
+  token: string,
+  phone: string
+): Promise<GateOrderLookupMatch[]> {
+  const response = await fetch(resolveApiUrl('/api/admin/tickets/lookup-phone'), {
+    method: 'POST',
+    headers: {
+      ...authHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ phone }),
+    cache: 'no-store',
+  });
+  const data = await parseResponse<{ ok: boolean; matches: GateOrderLookupMatch[] }>(response);
+  return Array.isArray(data.matches) ? data.matches : [];
+}
+
+export async function checkInGateTicketByIdApi(
+  token: string,
+  ticketId: string
+): Promise<QrVerifyResponse> {
+  const response = await fetch(resolveApiUrl('/api/admin/tickets/check-in'), {
+    method: 'POST',
+    headers: {
+      ...authHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ticketId }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as QrVerifyResponse;
+  if (!response.ok) {
+    return {
+      ok: false,
+      code: payload.code,
+      error: payload.error || `Check-in failed (${response.status}).`,
+      ticket: payload.ticket,
+    };
+  }
+  return payload;
+}
+
+export async function fetchGateRecentCheckInsApi(token: string): Promise<IssuedTicketRecord[]> {
+  const response = await fetchWithTransientRetry(
+    resolveApiUrl('/api/admin/tickets/checkins'),
+    {
+      headers: authHeaders(token),
+      cache: 'no-store',
+    },
+    { retryOnTransient: true }
+  );
+  const data = await parseResponse<{ ok: boolean; tickets: IssuedTicketRecord[] }>(response);
+  return Array.isArray(data.tickets) ? data.tickets : [];
+}
+
+

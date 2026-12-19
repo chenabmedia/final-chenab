@@ -1,5 +1,6 @@
 import type {
   ContactInquiryInput,
+  ConvenienceFeeConfig,
   DemoSubmissionInput,
   ReleaseItem,
   ReleaseType,
@@ -7,6 +8,7 @@ import type {
   TicketCategory,
   TicketOrderSummary,
 } from '../types/domain';
+import { calculateTicketPricingPaise, formatInrExact } from './ticketPricing';
 
 export type ValidationErrors<T> = Partial<Record<keyof T, string>>;
 
@@ -119,7 +121,8 @@ export function filterReleases(
 export function calculateTicketOrder(
   categories: TicketCategory[],
   categoryId: string,
-  requestedQuantity: number
+  requestedQuantity: number,
+  feeConfig?: ConvenienceFeeConfig | null
 ): TicketOrderSummary | null {
   const category = categories.find((item) => item.id === categoryId);
   if (!category) return null;
@@ -128,12 +131,24 @@ export function calculateTicketOrder(
   if (maxAllowed <= 0) return null;
 
   const safeQuantity = Math.max(1, Math.min(Math.floor(requestedQuantity), maxAllowed));
+  const breakdown = calculateTicketPricingPaise({
+    unitPriceInr: category.priceInr,
+    quantity: safeQuantity,
+    feeConfig,
+  });
 
   return {
     categoryName: category.name,
-    unitPriceInr: category.priceInr,
-    quantity: safeQuantity,
-    subtotalInr: category.priceInr * safeQuantity,
+    unitPriceInr: breakdown.unitPriceInr,
+    quantity: breakdown.quantity,
+    subtotalInr: breakdown.subtotalInr,
+    convenienceFeeEnabled: breakdown.convenienceFeeEnabled,
+    convenienceFeeType: breakdown.convenienceFeeType,
+    convenienceFeeApplication: breakdown.convenienceFeeApplication,
+    convenienceFeeValue: breakdown.convenienceFeeValue,
+    convenienceFeeInr: breakdown.convenienceFeeInr,
+    totalAmountInr: breakdown.totalAmountInr,
+    totalAmountPaise: breakdown.totalAmountPaise,
     currency: 'INR',
   };
 }
@@ -170,7 +185,7 @@ export function validateTicketBooking(
 }
 
 export function formatInr(amount: number): string {
-  return `INR ${amount.toLocaleString('en-IN')}`;
+  return formatInrExact(amount);
 }
 
 export function createReferenceCode(prefix: 'CHN-DEMO' | 'CHN-MSG' | 'CHN-TKT'): string {

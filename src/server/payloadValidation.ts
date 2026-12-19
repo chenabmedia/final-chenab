@@ -15,7 +15,20 @@ import type {
   MediaItem,
   PublishStatus,
 } from '../types/media';
-import type { EventStatus, ReleaseTrack, ReleaseType, TicketCategory } from '../types/domain';
+import type {
+  ConvenienceFeeConfig,
+  EventStatus,
+  ReleaseTrack,
+  ReleaseType,
+  TicketCategory,
+} from '../types/domain';
+import {
+  isValidConvenienceFeeApplication,
+  isValidConvenienceFeeType,
+  MAX_FIXED_CONVENIENCE_FEE_INR,
+  MAX_PERCENT_CONVENIENCE_FEE,
+  roundInrTwoDecimals,
+} from '../lib/ticketPricing';
 import { ALLOWED_IMAGE_MIME_TYPES, isValidMediaCategory, MAX_IMAGE_FILE_SIZE_BYTES } from './mediaSecurity';
 
 const DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -99,8 +112,10 @@ const TICKETED_EVENT_KEYS = new Set([
   'posterMediaId',
   'bookingNotes',
   'categories',
+  'convenienceFee',
   'isSamplePlaceholder',
 ]);
+const CONVENIENCE_FEE_KEYS = new Set(['enabled', 'type', 'value', 'application']);
 const TICKET_CATEGORY_KEYS = new Set([
   'id',
   'name',
@@ -1072,11 +1087,55 @@ export function validateAndSanitizeTicketedEvent(
         id: cat.id,
         name: cat.name,
         description: cat.description,
-        priceInr: cat.priceInr,
-        availableQuantity: cat.availableQuantity,
-        maxPerOrder: cat.maxPerOrder,
+        priceInr: roundInrTwoDecimals(cat.priceInr),
+        availableQuantity: Math.floor(cat.availableQuantity),
+        maxPerOrder: Math.floor(cat.maxPerOrder),
       });
     }
+  }
+
+  let convenienceFee: ConvenienceFeeConfig | undefined;
+  if (te.convenienceFee !== undefined) {
+    if (!isPlainObject(te.convenienceFee)) {
+      return { ok: false, error: 'Invalid convenienceFee configuration object.' };
+    }
+    const unexpectedFee = findUnexpectedKey(te.convenienceFee, CONVENIENCE_FEE_KEYS);
+    if (unexpectedFee) {
+      return {
+        ok: false,
+        error: `Unexpected field "${unexpectedFee}" in ticketedEvent.convenienceFee.`,
+      };
+    }
+    const cf = te.convenienceFee;
+    if (typeof cf.enabled !== 'boolean') {
+      return { ok: false, error: 'convenienceFee.enabled must be a boolean.' };
+    }
+    if (!isValidConvenienceFeeType(cf.type)) {
+      return { ok: false, error: 'convenienceFee.type must be "fixed" or "percentage".' };
+    }
+    if (!isValidConvenienceFeeApplication(cf.application)) {
+      return {
+        ok: false,
+        error: 'convenienceFee.application must be "per_ticket" or "per_booking".',
+      };
+    }
+    const maxVal =
+      cf.type === 'percentage' ? MAX_PERCENT_CONVENIENCE_FEE : MAX_FIXED_CONVENIENCE_FEE_INR;
+    if (!isFiniteNumberBetween(cf.value, 0, maxVal)) {
+      return {
+        ok: false,
+        error:
+          cf.type === 'percentage'
+            ? `convenienceFee.value must be between 0 and ${MAX_PERCENT_CONVENIENCE_FEE}% for percentage fees.`
+            : `convenienceFee.value must be between 0 and INR ${MAX_FIXED_CONVENIENCE_FEE_INR} for fixed fees.`,
+      };
+    }
+    convenienceFee = {
+      enabled: cf.enabled,
+      type: cf.type,
+      value: roundInrTwoDecimals(cf.value),
+      application: cf.application,
+    };
   }
 
   return {
@@ -1099,6 +1158,7 @@ export function validateAndSanitizeTicketedEvent(
       ...(typeof te.posterMediaId === 'string' ? { posterMediaId: te.posterMediaId } : {}),
       bookingNotes,
       categories,
+      ...(convenienceFee ? { convenienceFee } : {}),
       ...(typeof te.isSamplePlaceholder === 'boolean'
         ? { isSamplePlaceholder: te.isSamplePlaceholder }
         : {}),

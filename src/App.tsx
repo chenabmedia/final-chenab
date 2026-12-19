@@ -15,16 +15,23 @@ import { AdminPortalPage } from './pages/AdminPortalPage';
 import { ArtistsPage } from './pages/ArtistsPage';
 import { ContactPage } from './pages/ContactPage';
 import { EventsPage } from './pages/EventsPage';
+import { GateVerificationPage } from './pages/GateVerificationPage';
 import { HomePage } from './pages/HomePage';
 import { PrivacyPage, RefundPolicyPage, TermsPage } from './pages/LegalPages';
 import { MusicPage } from './pages/MusicPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { SubmitDemoPage } from './pages/SubmitDemoPage';
 import { TicketPage } from './pages/TicketPage';
+import { TicketStatusPage } from './pages/TicketStatusPage';
 
 function isAdminSubdomain(): boolean {
   if (typeof window === 'undefined') return false;
   return window.location.hostname.toLowerCase().startsWith('admin.');
+}
+
+function isGateSubdomain(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.hostname.toLowerCase().startsWith('tktverif.');
 }
 
 function FirebaseConfigurationErrorScreen({ message }: { message: string }) {
@@ -60,10 +67,14 @@ function RouteView() {
   const { pathname } = useRouter();
   const isAdminRoute =
     isAdminSubdomain() || pathname === '/admin' || pathname.startsWith('/admin/');
-  usePageMeta(isAdminRoute ? '/admin' : pathname);
+  const isGateRoute =
+    !isAdminRoute && (isGateSubdomain() || pathname === '/gate' || pathname.startsWith('/gate/'));
+  usePageMeta(isAdminRoute ? '/admin' : isGateRoute ? '/gate' : pathname);
 
   const content = isAdminRoute ? (
     <AdminPortalPage />
+  ) : isGateRoute ? (
+    <GateVerificationPage />
   ) : (
     <div className="flex min-h-screen flex-col bg-[#0A0A0A] text-[#F5F5F5]">
       <a
@@ -98,6 +109,8 @@ function RouteView() {
               return <RefundPolicyPage />;
             case '/ticket':
               return <TicketPage />;
+            case '/ticket/status':
+              return <TicketStatusPage />;
             default:
               return <NotFoundPage />;
           }

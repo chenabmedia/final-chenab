@@ -4,7 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { isValidEmailAddress } from './src/lib/validation';
+import { isValidEmailAddress, validateDemoSubmission } from './src/lib/validation';
 import { isPrimaryOwnerEmail } from './src/lib/adminRbac';
 import { createCorsMiddleware } from './src/server/corsConfig';
 import {
@@ -15,8 +15,12 @@ import {
   sendSafeErrorResponse,
 } from './src/server/errorHandling';
 import {
+  archiveTicketedShowAdminSdk,
   deleteCmsEntityAdminSdk,
   deleteMediaRecordFromAdminSdk,
+  deleteTicketedShowAdminSdk,
+  inspectShowDependentRecordsAdminSdk,
+  ShowHasDependentRecordsError,
   adminDb,
   bootstrapSuperAdminAdminSdk,
   checkAdminSdkFirestoreAccess,
@@ -43,6 +47,10 @@ import {
   verifyFirebaseAdminToken,
   type VerifiedAdminActor,
 } from './src/server/firebaseAdmin';
+import {
+  executeActiveEventsCleanup,
+  planActiveEventsCleanup,
+} from './src/server/activeEventsCleanup';
 import {
   findSamplePlaceholderIdsInCms,
   isSampleArtist,
@@ -83,6 +91,46 @@ import {
   readLegacyMigrationSnapshot,
   saveLocalPreviewImage,
 } from './src/server/store';
+import {
+  buildVerifiedPaymentSummary,
+  createCashfreeTransport,
+  getCashfreeConfig,
+  getPublicCashfreeStatus,
+  normalizeCashfreePhone,
+  parseCashfreeWebhookEvent,
+  verifyCashfreeWebhookSignature,
+  type CashfreeApiTransport,
+} from './src/server/cashfreeClient';
+import {
+  sendDemoReviewDecisionEmail,
+  sendDemoSubmissionEmails,
+  sendTicketConfirmationEmail,
+} from './src/server/resendEmail';
+import {
+  checkInTicketById,
+  listRecentCheckIns,
+  lookupBookingsByPhone,
+} from './src/server/gateVerification';
+import {
+  applyVerifiedRefundToOrder,
+  finalizeVerifiedPaymentAndIssueTickets,
+  generateOrderReferenceId,
+  generateOrderStatusToken,
+  generateQrPngBuffer,
+  hashQrToken,
+  releasePendingOrderInventory,
+  RESERVATION_TTL_MS,
+  verifyAndCheckInTicketByQr,
+  verifyOrderStatusToken,
+  type MinimalTicketingDb,
+} from './src/server/ticketIssuance';
+import {
+  normalizeIdempotencyKey,
+  PaymentPreparationError,
+  prepareTicketOrderWithInventoryTransaction,
+  type MinimalTicketingFirestore,
+} from './src/server/ticketingPayments';
+import type { TicketCategory } from './src/types/domain';
 import type {
   AdminRole,
   AssociatedEntityType,
@@ -90,6 +138,7 @@ import type {
   CmsEvent,
   CmsRelease,
   DemoReviewStatus,
+  IssuedTicketRecord,
   MediaCategory,
   MediaItem,
   PaymentReconciliationStatus,
@@ -327,14 +376,220 @@ async function uploadImageBinary(params: {
   };
 }
 
-export async function createAppServer() {
+export interface AppServerOptions {
+  ticketingDb?: MinimalTicketingDb;
+  cashfreeTransport?: CashfreeApiTransport;
+  env?: Record<string, string | undefined>;
+  resendFetch?: typeof fetch;
+  authVerifier?: typeof verifyFirebaseAdminToken;
+}
+
+const PUBLIC_TICKET_RATE_WINDOW_MS = 60_000;
+const PUBLIC_TICKET_RATE_MAX = 25;
+
+function createIpRateLimiter(windowMs: number, maxRequests: number) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    if (hits.size > 2000) {
+      for (const [k, v] of hits.entries()) {
+        if (v.resetAt <= now) hits.delete(k);
+      }
+    }
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 80);
+    const entry = hits.get(ip);
+    if (!entry || entry.resetAt <= now) {
+      hits.set(ip, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (entry.count >= maxRequests) {
+      res.status(429).json({
+        code: 'RATE_LIMIT_EXCEEDED',
+        error: 'Too many ticket requests. Please wait a minute and try again.',
+      });
+      return;
+    }
+    entry.count += 1;
+    next();
+  };
+}
+
+export async function createAppServer(options?: AppServerOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  const isProd = process.env.NODE_ENV === 'production' || process.env.STRICT_ADMIN_SDK === 'true';
+  const serverEnv = options?.env ?? process.env;
+  const isProd = serverEnv.NODE_ENV === 'production' || serverEnv.STRICT_ADMIN_SDK === 'true';
   const allowPreviewClientFallback = !isProd;
   const uploadLimiter = new UploadConcurrencyLimiter(MAX_CONCURRENT_UPLOADS);
+  const publicTicketLimiter = createIpRateLimiter(
+    PUBLIC_TICKET_RATE_WINDOW_MS,
+    PUBLIC_TICKET_RATE_MAX
+  );
+
+  const ticketingDb: MinimalTicketingDb =
+    options?.ticketingDb ?? (adminDb as unknown as MinimalTicketingDb);
+  const verifyTokenFn = options?.authVerifier ?? verifyFirebaseAdminToken;
+  const getCashfree = () => getCashfreeConfig(serverEnv);
+  const getCashfreeApi = () =>
+    options?.cashfreeTransport ?? createCashfreeTransport(getCashfree());
+
+  const requireAuth = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ) => {
+    const token = extractBearerToken(req);
+    const verified = await verifyTokenFn(token);
+    if (!verified.ok) {
+      res.status(verified.status).json({
+        code: verified.code,
+        error: verified.error,
+      });
+      return;
+    }
+    req.adminActor = verified.actor;
+    next();
+  };
+
+  async function findOrderByIdOrProviderOrderId(
+    rawOrderId: string
+  ): Promise<{ id: string; data: Record<string, unknown> } | null> {
+    if (!rawOrderId || rawOrderId.length > 160) return null;
+    if (isValidDocId(rawOrderId)) {
+      const ref = ticketingDb.collection('ticketOrders').doc(rawOrderId);
+      const directSnap = await ticketingDb.runTransaction((tx) => tx.get(ref));
+      if (directSnap.exists) {
+        return { id: directSnap.id, data: directSnap.data() ?? {} };
+      }
+    }
+    const ordersCol = ticketingDb.collection('ticketOrders');
+    if (ordersCol.where) {
+      const q = ordersCol.where('providerOrderId', '==', rawOrderId);
+      const snap = q.limit ? await q.limit(1).get() : await q.get();
+      if (snap.docs.length > 0) {
+        return { id: snap.docs[0].id, data: snap.docs[0].data() ?? {} };
+      }
+    }
+    return null;
+  }
+
+  async function dispatchVerifiedTicketsEmail(
+    issued: Awaited<ReturnType<typeof finalizeVerifiedPaymentAndIssueTickets>>
+  ): Promise<'sent' | 'failed' | 'skipped'> {
+    if (!issued.shouldSendEmail || issued.issuedWithTokens.length === 0) {
+      return issued.alreadyProcessed ? 'skipped' : 'skipped';
+    }
+    try {
+      const ticketsWithQr = await Promise.all(
+        issued.issuedWithTokens.map(async (item) => ({
+          ticketId: item.ticket.id,
+          seatNumber: item.ticket.seatNumber,
+          categoryName: item.ticket.categoryName,
+          qrPngBuffer: await generateQrPngBuffer(item.rawQrToken),
+        }))
+      );
+      const emailResult = await sendTicketConfirmationEmail(
+        {
+          toEmail: issued.attendeeEmail,
+          attendeeName: issued.attendeeName,
+          bookingReferenceId: issued.orderReferenceId,
+          eventTitle: issued.eventTitle,
+          eventDate: issued.eventDate,
+          doorsOpen: issued.doorsOpen,
+          venueName: issued.venueName,
+          venueAddress: issued.venueAddress,
+          posterImageUrl: issued.posterImage,
+          totalAmountInr: issued.totalAmountInr,
+          tickets: ticketsWithQr,
+        },
+        { env: serverEnv, fetchImpl: options?.resendFetch }
+      );
+
+      const nowIso = new Date().toISOString();
+      const orderRef = ticketingDb.collection('ticketOrders').doc(issued.orderId);
+      await ticketingDb.runTransaction(async (tx) => {
+        tx.update(orderRef, {
+          emailDeliveryStatus: emailResult.sent ? 'sent' : 'failed',
+          ...(emailResult.sent
+            ? { emailSentAt: nowIso }
+            : { emailFailureReason: (emailResult.reason ?? 'Email delivery failed.').slice(0, 200) }),
+          ...(emailResult.messageId ? { emailMessageId: emailResult.messageId } : {}),
+          updatedAt: nowIso,
+        });
+      });
+      return emailResult.sent ? 'sent' : 'failed';
+    } catch (error) {
+      logServerError('ticket-email-dispatch', error);
+      return 'failed';
+    }
+  }
+
+  async function sweepExpiredPendingOrders(): Promise<number> {
+    const ordersCol = ticketingDb.collection('ticketOrders');
+    if (!ordersCol.where) return 0;
+    const nowMs = Date.now();
+    const graceMs = 2 * 60 * 1000;
+    let releasedCount = 0;
+
+    try {
+      const q = ordersCol.where('status', '==', 'pending');
+      const snap = q.limit ? await q.limit(25).get() : await q.get();
+      const cfg = getCashfree();
+      const cashfreeApi = cfg.configured ? getCashfreeApi() : null;
+
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() ?? {};
+        if (data.inventoryReleased === true) continue;
+        const expiresAtRaw =
+          typeof data.reservationExpiresAt === 'string' ? Date.parse(data.reservationExpiresAt) : Number.NaN;
+        if (!Number.isFinite(expiresAtRaw) || nowMs < expiresAtRaw + graceMs) continue;
+
+        const providerOrderId =
+          typeof data.providerOrderId === 'string' && data.providerOrderId.trim()
+            ? data.providerOrderId.trim()
+            : docSnap.id;
+
+        if (cashfreeApi) {
+          try {
+            const [cfOrder, cfPayments] = await Promise.all([
+              cashfreeApi.getOrder(providerOrderId),
+              cashfreeApi.getOrderPayments(providerOrderId),
+            ]);
+            const summary = buildVerifiedPaymentSummary(cfOrder, cfPayments);
+            if (summary.status === 'SUCCESS') {
+              const issued = await finalizeVerifiedPaymentAndIssueTickets(ticketingDb, {
+                orderId: docSnap.id,
+                provider: 'cashfree',
+                cfPaymentId: summary.cfPaymentId,
+                verifiedAmountInr: summary.amountInr,
+                verifiedCurrency: summary.currency,
+                verifiedStatus: 'SUCCESS',
+                actorLabel: 'cashfree-expiry-reconcile',
+              });
+              await dispatchVerifiedTicketsEmail(issued);
+              continue;
+            }
+          } catch {
+            // If Cashfree lookup fails, still proceed to release only well-past-expiry unconfirmed reservations
+          }
+        }
+
+        const releaseRes = await releasePendingOrderInventory(ticketingDb, {
+          orderId: docSnap.id,
+          reason: 'Booking reservation expired before payment completion.',
+          actorLabel: 'reservation-expiry-sweep',
+        });
+        if (releaseRes.released) releasedCount += 1;
+      }
+    } catch (error) {
+      logServerError('sweep-expired-orders', error);
+    }
+
+    return releasedCount;
+  }
 
   // Enforce strict CORS origin allowlisting before body parsing so disallowed origins
   // cannot trigger JSON parsing or 2 MB payload buffering.
@@ -342,9 +597,160 @@ export async function createAppServer() {
     '/api',
     createCorsMiddleware({
       isProd,
-      extraOriginsEnv: process.env.CORS_ALLOWED_ORIGINS,
-      serviceOriginEnv: process.env.RENDER_EXTERNAL_URL,
+      extraOriginsEnv: serverEnv.CORS_ALLOWED_ORIGINS,
+      serviceOriginEnv: serverEnv.RENDER_EXTERNAL_URL,
     })
+  );
+
+  // IMPORTANT: Cashfree webhook MUST be mounted BEFORE express.json() so the exact
+  // raw request bytes are preserved for HMAC-SHA256 Base64 signature verification.
+  app.post(
+    '/api/payments/cashfree/webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const cfg = getCashfree();
+      if (!cfg.configured || !cfg.webhookSecret) {
+        res.status(503).json({
+          code: 'CASHFREE_WEBHOOK_NOT_CONFIGURED',
+          error: 'Cashfree webhook verification secret is not configured.',
+        });
+        return;
+      }
+
+      const rawBody = Buffer.isBuffer(req.body)
+        ? req.body
+        : typeof req.body === 'string'
+          ? Buffer.from(req.body, 'utf8')
+          : Buffer.alloc(0);
+
+      if (rawBody.length === 0) {
+        res.status(400).json({ code: 'EMPTY_WEBHOOK_BODY', error: 'Webhook body is empty.' });
+        return;
+      }
+
+      const timestamp = req.header('x-webhook-timestamp');
+      const signature = req.header('x-webhook-signature');
+
+      const validSig = verifyCashfreeWebhookSignature({
+        rawBody,
+        timestamp,
+        signature,
+        secret: cfg.webhookSecret,
+      });
+
+      if (!validSig) {
+        res.status(401).json({
+          code: 'INVALID_WEBHOOK_SIGNATURE',
+          error: 'Webhook signature verification failed.',
+        });
+        return;
+      }
+
+      try {
+        const event = parseCashfreeWebhookEvent(rawBody);
+        const orderMatch = await findOrderByIdOrProviderOrderId(event.orderId);
+        if (!orderMatch) {
+          res.status(200).json({ ok: true, ignored: true, reason: 'ORDER_NOT_FOUND' });
+          return;
+        }
+
+        const providerOrderId =
+          typeof orderMatch.data.providerOrderId === 'string' && orderMatch.data.providerOrderId
+            ? orderMatch.data.providerOrderId
+            : event.orderId;
+        const cashfreeApi = getCashfreeApi();
+
+        if (event.eventType === 'PAYMENT_SUCCESS_WEBHOOK') {
+          const [cfOrder, cfPayments] = await Promise.all([
+            cashfreeApi.getOrder(providerOrderId),
+            cashfreeApi.getOrderPayments(providerOrderId),
+          ]);
+          const verified = buildVerifiedPaymentSummary(cfOrder, cfPayments);
+          if (verified.status !== 'SUCCESS') {
+            res.status(200).json({ ok: true, verifiedStatus: verified.status, issued: false });
+            return;
+          }
+
+          const issued = await finalizeVerifiedPaymentAndIssueTickets(ticketingDb, {
+            orderId: orderMatch.id,
+            provider: 'cashfree',
+            cfPaymentId: verified.cfPaymentId || event.cfPaymentId,
+            verifiedAmountInr: verified.amountInr,
+            verifiedCurrency: verified.currency,
+            verifiedStatus: 'SUCCESS',
+            actorLabel: 'cashfree-webhook',
+          });
+          await dispatchVerifiedTicketsEmail(issued);
+
+          res.status(200).json({
+            ok: true,
+            duplicate: issued.alreadyProcessed,
+            orderId: issued.orderId,
+            ticketCount: issued.ticketIds.length,
+          });
+          return;
+        }
+
+        if (
+          event.eventType === 'PAYMENT_FAILED_WEBHOOK' ||
+          event.eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
+        ) {
+          const releaseRes = await releasePendingOrderInventory(ticketingDb, {
+            orderId: orderMatch.id,
+            reason: event.paymentMessage || event.eventType,
+            cfPaymentId: event.cfPaymentId,
+            actorLabel: 'cashfree-webhook',
+          });
+          res.status(200).json({
+            ok: true,
+            released: releaseRes.released,
+            status: releaseRes.status,
+          });
+          return;
+        }
+
+        if (event.eventType === 'REFUND_STATUS_WEBHOOK' && event.refundId) {
+          const cfRefund = await cashfreeApi.getRefund(providerOrderId, event.refundId);
+          const txDocId = String(orderMatch.data.paymentTransactionId ?? `pay_${orderMatch.id.slice(4)}`);
+          const refundRes = await applyVerifiedRefundToOrder(ticketingDb, {
+            orderId: orderMatch.id,
+            transactionId: txDocId,
+            refundId: cfRefund.refund_id || event.refundId,
+            refundStatus: cfRefund.refund_status,
+            refundAmountInr: Number(cfRefund.refund_amount ?? event.refundAmountInr ?? 0),
+            refundReason: cfRefund.refund_note,
+            actorEmail: 'cashfree-webhook@chenabmedia.in',
+            actorUid: 'system',
+            actorRole: 'system',
+          });
+          res.status(200).json({
+            ok: true,
+            refundApplied: true,
+            ...refundRes,
+          });
+          return;
+        }
+
+        res.status(200).json({ ok: true, ignored: true, eventType: event.eventType });
+      } catch (error) {
+        if (error instanceof PaymentPreparationError) {
+          res.status(error.statusCode >= 500 ? 500 : 200).json({
+            ok: false,
+            code: error.code,
+            error: error.message,
+          });
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CASHFREE_WEBHOOK_ERROR',
+          message: 'Failed to process Cashfree webhook event.',
+          context: 'cashfree-webhook',
+          error,
+        });
+      }
+    }
   );
 
   app.use(express.json({ limit: '2mb' }));
@@ -472,6 +878,653 @@ export async function createAppServer() {
           isPermissionDeniedError(error) || isAdminSdkInfraError(error)
             ? 'client-firestore-required'
             : 'unavailable',
+      });
+    }
+  });
+
+  // --- Public Cashfree Ticketing Checkout & Server-Side Verification Endpoints ---
+
+  app.get('/api/tickets/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicCashfreeStatus(serverEnv));
+  });
+
+  app.post('/api/tickets/create-order', publicTicketLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = getCashfree();
+    if (!cfg.enabled) {
+      res.status(503).json({
+        code: 'CHECKOUT_DISABLED',
+        error:
+          cfg.reason ||
+          'Online ticket checkout is currently disabled pending Cashfree activation.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+    const categoryId = typeof body.categoryId === 'string' ? body.categoryId.trim() : '';
+    const quantity = Number(body.quantity);
+    const attendeeName = typeof body.attendeeName === 'string' ? body.attendeeName.trim() : '';
+    const attendeeEmail = typeof body.attendeeEmail === 'string' ? body.attendeeEmail.trim().toLowerCase() : '';
+    const attendeePhone = typeof body.attendeePhone === 'string' ? body.attendeePhone.trim() : '';
+    const rawIdemKey =
+      (typeof req.header('idempotency-key') === 'string' ? req.header('idempotency-key') : undefined) ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+
+    if (!isValidDocId(eventId) || !isValidDocId(categoryId)) {
+      res.status(400).json({ code: 'INVALID_EVENT_OR_CATEGORY', error: 'Invalid event or ticket category.' });
+      return;
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+      res.status(400).json({ code: 'INVALID_TICKET_QUANTITY', error: 'Ticket quantity must be a whole number between 1 and 20.' });
+      return;
+    }
+    if (attendeeName.length < 2 || attendeeName.length > 100 || !isValidEmailAddress(attendeeEmail)) {
+      res.status(400).json({ code: 'INVALID_ATTENDEE_DETAILS', error: 'Provide a valid full name and email address.' });
+      return;
+    }
+
+    let normalizedPhone: string;
+    let idempotencyKey: string;
+    try {
+      normalizedPhone = normalizeCashfreePhone(attendeePhone);
+      idempotencyKey = normalizeIdempotencyKey(rawIdemKey || '');
+    } catch (error) {
+      if (error instanceof PaymentPreparationError) {
+        res.status(error.statusCode).json({ code: error.code, error: error.message });
+        return;
+      }
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Invalid phone number or idempotency key.' });
+      return;
+    }
+
+    // Reclaim abandoned reservations before validating inventory
+    await sweepExpiredPendingOrders();
+
+    const orderReferenceId = generateOrderReferenceId();
+    let prepared: Awaited<ReturnType<typeof prepareTicketOrderWithInventoryTransaction>>;
+    try {
+      prepared = await prepareTicketOrderWithInventoryTransaction(
+        ticketingDb as unknown as MinimalTicketingFirestore,
+        {
+          orderId: orderReferenceId,
+          orderReferenceId,
+          transactionId: '',
+          idempotencyKey,
+          eventId,
+          categoryId,
+          quantity,
+          attendeeName,
+          attendeeEmail,
+          attendeePhone: normalizedPhone,
+          provider: 'cashfree',
+        }
+      );
+    } catch (error) {
+      if (error instanceof PaymentPreparationError) {
+        res.status(error.statusCode).json({ code: error.code, error: error.message });
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'TICKET_ORDER_PREPARE_FAILED',
+        message: 'Failed to reserve tickets for checkout.',
+        context: 'tickets-create-order-prepare',
+        error,
+      });
+      return;
+    }
+
+    const orderRef = ticketingDb.collection('ticketOrders').doc(prepared.orderId);
+    const txRef = ticketingDb.collection('paymentTransactions').doc(prepared.transactionId);
+
+    // Handle idempotent replay: return active session or already-confirmed status safely
+    if (prepared.idempotentReplay) {
+      const existingSnap = await ticketingDb.runTransaction((tx) => tx.get(orderRef));
+      const existing = existingSnap.data() ?? {};
+      const statusToken = generateOrderStatusToken();
+      const accessTokenHash = hashQrToken(statusToken);
+      const existingSession =
+        typeof existing.paymentSessionId === 'string' ? existing.paymentSessionId : '';
+      const existingExpires =
+        typeof existing.reservationExpiresAt === 'string' ? existing.reservationExpiresAt : '';
+      const isActivePending =
+        existing.status === 'pending' &&
+        Boolean(existingSession) &&
+        (!existingExpires || Date.parse(existingExpires) > Date.now());
+
+      if (isActivePending) {
+        await ticketingDb.runTransaction(async (tx) => {
+          tx.update(orderRef, { accessTokenHash, updatedAt: new Date().toISOString() });
+        });
+        res.status(200).json({
+          ok: true,
+          idempotentReplay: true,
+          orderId: prepared.orderId,
+          referenceId: String(existing.referenceId ?? prepared.orderId),
+          paymentSessionId: existingSession,
+          environment: cfg.environment,
+          unitPriceInr: prepared.unitPriceInr,
+          subtotalInr: prepared.subtotalInr,
+          convenienceFeeEnabled: prepared.convenienceFeeEnabled,
+          convenienceFeeType: prepared.convenienceFeeType,
+          convenienceFeeApplication: prepared.convenienceFeeApplication,
+          convenienceFeeValue: prepared.convenienceFeeValue,
+          convenienceFeeInr: prepared.convenienceFeeInr,
+          amountInr: prepared.totalAmountInr,
+          amountPaise: prepared.amountSubunitsPaise,
+          currency: 'INR',
+          reservationExpiresAt: existingExpires || new Date(Date.now() + RESERVATION_TTL_MS).toISOString(),
+          statusToken,
+        });
+        return;
+      }
+
+      if (existing.status === 'confirmed' || existing.status === 'checked_in') {
+        res.status(409).json({
+          code: 'ORDER_ALREADY_PAID',
+          error: 'This booking has already been paid and confirmed.',
+          orderId: prepared.orderId,
+          referenceId: String(existing.referenceId ?? prepared.orderId),
+        });
+        return;
+      }
+    }
+
+    const reservationExpiresAt = new Date(Date.now() + RESERVATION_TTL_MS).toISOString();
+    const statusToken = generateOrderStatusToken();
+    const accessTokenHash = hashQrToken(statusToken);
+    const cfOrderId = prepared.idempotentReplay
+      ? `${prepared.orderId}_r${Date.now().toString(36).slice(-4)}`
+      : prepared.orderId;
+
+    const notifyUrl = cfg.webhookUrlBase
+      ? `${cfg.webhookUrlBase}/api/payments/cashfree/webhook`
+      : undefined;
+    const returnUrl = `${cfg.returnUrlBase}/ticket/status?order_id=${encodeURIComponent(prepared.orderId)}`;
+    const customerId = `cust_${hashQrToken(attendeeEmail).slice(0, 20)}`;
+
+    try {
+      const cfOrder = await getCashfreeApi().createOrder({
+        orderId: cfOrderId,
+        amountInr: prepared.totalAmountInr,
+        currency: 'INR',
+        customerId,
+        customerName: attendeeName,
+        customerEmail: attendeeEmail,
+        customerPhone: normalizedPhone,
+        returnUrl,
+        ...(notifyUrl ? { notifyUrl } : {}),
+        orderExpiryTime: reservationExpiresAt,
+        orderNote: `CHENAB Media ticket booking ${orderReferenceId}`,
+      });
+
+      if (!cfOrder.payment_session_id) {
+        throw new PaymentPreparationError(
+          'CASHFREE_SESSION_MISSING',
+          'Cashfree did not return a payment session ID.',
+          502
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      await ticketingDb.runTransaction(async (tx) => {
+        tx.update(orderRef, {
+          providerOrderId: cfOrder.order_id || cfOrderId,
+          cfOrderId: cfOrder.cf_order_id !== undefined ? String(cfOrder.cf_order_id) : '',
+          paymentSessionId: cfOrder.payment_session_id,
+          reservationExpiresAt: cfOrder.order_expiry_time || reservationExpiresAt,
+          accessTokenHash,
+          inventoryReleased: false,
+          retryCount: 0,
+          updatedAt: nowIso,
+        });
+        tx.update(txRef, {
+          provider: 'cashfree',
+          providerOrderId: cfOrder.order_id || cfOrderId,
+          cfOrderId: cfOrder.cf_order_id !== undefined ? String(cfOrder.cf_order_id) : '',
+          updatedAt: nowIso,
+        });
+      });
+
+      res.status(201).json({
+        ok: true,
+        idempotentReplay: false,
+        orderId: prepared.orderId,
+        referenceId: orderReferenceId,
+        paymentSessionId: cfOrder.payment_session_id,
+        environment: cfg.environment,
+        unitPriceInr: prepared.unitPriceInr,
+        subtotalInr: prepared.subtotalInr,
+        convenienceFeeEnabled: prepared.convenienceFeeEnabled,
+        convenienceFeeType: prepared.convenienceFeeType,
+        convenienceFeeApplication: prepared.convenienceFeeApplication,
+        convenienceFeeValue: prepared.convenienceFeeValue,
+        convenienceFeeInr: prepared.convenienceFeeInr,
+        amountInr: prepared.totalAmountInr,
+        amountPaise: prepared.amountSubunitsPaise,
+        currency: 'INR',
+        reservationExpiresAt: cfOrder.order_expiry_time || reservationExpiresAt,
+        statusToken,
+      });
+    } catch (error) {
+      // Release reserved inventory if Cashfree order creation fails so seats are never stranded
+      if (!prepared.idempotentReplay) {
+        try {
+          await releasePendingOrderInventory(ticketingDb, {
+            orderId: prepared.orderId,
+            reason: 'Cashfree order creation failed.',
+            actorLabel: 'cashfree-create-order-rollback',
+          });
+        } catch (rollbackErr) {
+          logServerError('tickets-create-order-rollback', rollbackErr);
+        }
+      }
+
+      if (error instanceof PaymentPreparationError) {
+        res.status(error.statusCode).json({ code: error.code, error: error.message });
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 502,
+        code: 'CASHFREE_ORDER_FAILED',
+        message: 'Unable to initialize Cashfree payment session.',
+        context: 'tickets-create-order-cashfree',
+        error,
+      });
+    }
+  });
+
+  app.post('/api/tickets/verify-order', publicTicketLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    const statusToken = typeof req.body?.statusToken === 'string' ? req.body.statusToken.trim() : '';
+
+    if (!isValidDocId(orderId)) {
+      res.status(400).json({ code: 'INVALID_ORDER_ID', error: 'Invalid booking order ID.' });
+      return;
+    }
+
+    try {
+      const orderRef = ticketingDb.collection('ticketOrders').doc(orderId);
+      const orderSnap = await ticketingDb.runTransaction((tx) => tx.get(orderRef));
+      if (!orderSnap.exists) {
+        res.status(404).json({ code: 'ORDER_NOT_FOUND', error: 'Booking order not found.' });
+        return;
+      }
+
+      const orderData = orderSnap.data() ?? {};
+      if (!verifyOrderStatusToken(statusToken, typeof orderData.accessTokenHash === 'string' ? orderData.accessTokenHash : undefined)) {
+        res.status(403).json({
+          code: 'UNAUTHORIZED_ORDER_ACCESS',
+          error: 'Valid booking verification token is required to view this booking status.',
+        });
+        return;
+      }
+
+      const currentStatus = String(orderData.status ?? 'pending') as TicketOrderStatus;
+      let emailDeliveryStatus =
+        typeof orderData.emailDeliveryStatus === 'string' ? orderData.emailDeliveryStatus : undefined;
+      let ticketIds = Array.isArray(orderData.ticketIds) ? (orderData.ticketIds as string[]) : [];
+      let failureReason =
+        typeof orderData.failureReason === 'string' ? orderData.failureReason : undefined;
+      let finalStatus: TicketOrderStatus = currentStatus;
+
+      const cfg = getCashfree();
+      if (
+        cfg.configured &&
+        (currentStatus === 'pending' || currentStatus === 'cancelled')
+      ) {
+        const providerOrderId =
+          typeof orderData.providerOrderId === 'string' && orderData.providerOrderId.trim()
+            ? orderData.providerOrderId.trim()
+            : orderId;
+
+        const cashfreeApi = getCashfreeApi();
+        const [cfOrder, cfPayments] = await Promise.all([
+          cashfreeApi.getOrder(providerOrderId),
+          cashfreeApi.getOrderPayments(providerOrderId),
+        ]);
+        const verified = buildVerifiedPaymentSummary(cfOrder, cfPayments);
+
+        if (verified.status === 'SUCCESS') {
+          const issued = await finalizeVerifiedPaymentAndIssueTickets(ticketingDb, {
+            orderId,
+            provider: 'cashfree',
+            cfPaymentId: verified.cfPaymentId,
+            verifiedAmountInr: verified.amountInr,
+            verifiedCurrency: verified.currency,
+            verifiedStatus: 'SUCCESS',
+            actorLabel: 'cashfree-verify-order',
+          });
+          const mailState = await dispatchVerifiedTicketsEmail(issued);
+          finalStatus = 'confirmed';
+          ticketIds = issued.ticketIds;
+          failureReason = undefined;
+          if (mailState === 'sent' || mailState === 'failed') {
+            emailDeliveryStatus = mailState;
+          }
+        } else if (verified.status === 'FAILED' && currentStatus === 'pending') {
+          const releaseRes = await releasePendingOrderInventory(ticketingDb, {
+            orderId,
+            reason: verified.message || 'Payment failed or was abandoned.',
+            cfPaymentId: verified.cfPaymentId,
+            actorLabel: 'cashfree-verify-order',
+          });
+          finalStatus = releaseRes.status;
+          failureReason = verified.message || 'Payment failed or was abandoned.';
+        }
+      }
+
+      const canRetry =
+        cfg.enabled &&
+        (finalStatus === 'pending' || finalStatus === 'cancelled');
+
+      res.json({
+        ok: true,
+        orderId,
+        referenceId: String(orderData.referenceId ?? orderId),
+        status: finalStatus,
+        paymentStatus:
+          finalStatus === 'confirmed' || finalStatus === 'checked_in'
+            ? 'captured'
+            : finalStatus === 'refunded'
+              ? 'refunded'
+              : finalStatus === 'cancelled'
+                ? 'failed'
+                : 'pending',
+        eventTitle: String(orderData.eventTitle ?? ''),
+        categoryName: String(orderData.categoryName ?? ''),
+        quantity: Number(orderData.quantity ?? 1),
+        unitPriceInr: Number(orderData.unitPriceInr ?? 0),
+        subtotalInr:
+          typeof orderData.subtotalInr === 'number'
+            ? orderData.subtotalInr
+            : Number(orderData.totalAmountInr ?? 0),
+        convenienceFeeEnabled: Boolean(orderData.convenienceFeeEnabled ?? false),
+        convenienceFeeType:
+          orderData.convenienceFeeType === 'percentage' ? 'percentage' : 'fixed',
+        convenienceFeeApplication:
+          orderData.convenienceFeeApplication === 'per_booking' ? 'per_booking' : 'per_ticket',
+        convenienceFeeValue: Number(orderData.convenienceFeeValue ?? 0),
+        convenienceFeeInr: Number(orderData.convenienceFeeInr ?? 0),
+        totalAmountInr: Number(orderData.totalAmountInr ?? 0),
+        totalAmountPaise:
+          typeof orderData.totalAmountPaise === 'number'
+            ? orderData.totalAmountPaise
+            : Math.round(Number(orderData.totalAmountInr ?? 0) * 100),
+        currency: 'INR',
+        attendeeName: String(orderData.attendeeName ?? ''),
+        attendeeEmail: String(orderData.attendeeEmail ?? ''),
+        ticketIds: finalStatus === 'confirmed' || finalStatus === 'checked_in' ? ticketIds : [],
+        emailDeliveryStatus,
+        failureReason,
+        reservationExpiresAt:
+          typeof orderData.reservationExpiresAt === 'string'
+            ? orderData.reservationExpiresAt
+            : undefined,
+        environment: cfg.environment,
+        canRetry,
+      });
+    } catch (error) {
+      if (error instanceof PaymentPreparationError) {
+        res.status(error.statusCode).json({ code: error.code, error: error.message });
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 502,
+        code: 'TICKET_VERIFY_FAILED',
+        message: 'Unable to verify payment status with Cashfree right now.',
+        context: 'tickets-verify-order',
+        error,
+      });
+    }
+  });
+
+  app.post('/api/tickets/retry-order', publicTicketLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = getCashfree();
+    if (!cfg.enabled) {
+      res.status(503).json({
+        code: 'CHECKOUT_DISABLED',
+        error: 'Online ticket checkout is currently disabled.',
+      });
+      return;
+    }
+
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    const statusToken = typeof req.body?.statusToken === 'string' ? req.body.statusToken.trim() : '';
+
+    if (!isValidDocId(orderId)) {
+      res.status(400).json({ code: 'INVALID_ORDER_ID', error: 'Invalid booking order ID.' });
+      return;
+    }
+
+    try {
+      const orderRef = ticketingDb.collection('ticketOrders').doc(orderId);
+      const orderSnap = await ticketingDb.runTransaction((tx) => tx.get(orderRef));
+      if (!orderSnap.exists) {
+        res.status(404).json({ code: 'ORDER_NOT_FOUND', error: 'Booking order not found.' });
+        return;
+      }
+
+      const orderData = orderSnap.data() ?? {};
+      if (!verifyOrderStatusToken(statusToken, typeof orderData.accessTokenHash === 'string' ? orderData.accessTokenHash : undefined)) {
+        res.status(403).json({
+          code: 'UNAUTHORIZED_ORDER_ACCESS',
+          error: 'Valid booking verification token is required to retry payment.',
+        });
+        return;
+      }
+
+      const currentStatus = String(orderData.status ?? 'pending') as TicketOrderStatus;
+      if (currentStatus === 'refunded') {
+        res.status(409).json({ code: 'ORDER_REFUNDED', error: 'This booking has been refunded.' });
+        return;
+      }
+      if (currentStatus === 'confirmed' || currentStatus === 'checked_in') {
+        res.status(409).json({
+          code: 'ORDER_ALREADY_PAID',
+          error: 'This booking is already confirmed. Check your booking status or email.',
+        });
+        return;
+      }
+
+      const existingProviderOrderId =
+        typeof orderData.providerOrderId === 'string' && orderData.providerOrderId.trim()
+          ? orderData.providerOrderId.trim()
+          : orderId;
+      const cashfreeApi = getCashfreeApi();
+
+      // Safety check: NEVER create a retry session if the previous Cashfree order already succeeded!
+      try {
+        const [cfOrder, cfPayments] = await Promise.all([
+          cashfreeApi.getOrder(existingProviderOrderId),
+          cashfreeApi.getOrderPayments(existingProviderOrderId),
+        ]);
+        const verified = buildVerifiedPaymentSummary(cfOrder, cfPayments);
+        if (verified.status === 'SUCCESS') {
+          const issued = await finalizeVerifiedPaymentAndIssueTickets(ticketingDb, {
+            orderId,
+            provider: 'cashfree',
+            cfPaymentId: verified.cfPaymentId,
+            verifiedAmountInr: verified.amountInr,
+            verifiedCurrency: verified.currency,
+            verifiedStatus: 'SUCCESS',
+            actorLabel: 'cashfree-retry-guard',
+          });
+          await dispatchVerifiedTicketsEmail(issued);
+          res.status(409).json({
+            code: 'ORDER_ALREADY_PAID',
+            error: 'Your previous payment succeeded and your tickets have been issued.',
+            orderId,
+            ticketIds: issued.ticketIds,
+          });
+          return;
+        }
+        // If existing session is still active/unexpired, reuse it without creating a duplicate session
+        if (
+          currentStatus === 'pending' &&
+          cfOrder.order_status?.toUpperCase() === 'ACTIVE' &&
+          typeof orderData.paymentSessionId === 'string' &&
+          orderData.paymentSessionId &&
+          typeof orderData.reservationExpiresAt === 'string' &&
+          Date.parse(orderData.reservationExpiresAt) > Date.now()
+        ) {
+          res.json({
+            ok: true,
+            reusedSession: true,
+            orderId,
+            referenceId: String(orderData.referenceId ?? orderId),
+            paymentSessionId: orderData.paymentSessionId,
+            environment: cfg.environment,
+            amountInr: Number(orderData.totalAmountInr ?? 0),
+            currency: 'INR',
+            reservationExpiresAt: orderData.reservationExpiresAt,
+          });
+          return;
+        }
+      } catch {
+        // Proceed to create a new Cashfree attempt for the SAME booking record
+      }
+
+      const nextRetryCount = Number(orderData.retryCount ?? 0) + 1;
+      const quantity = Math.max(1, Math.floor(Number(orderData.quantity ?? 1)));
+      const categoryId = String(orderData.categoryId ?? '');
+      const eventId = String(orderData.eventId ?? '');
+      const nowIso = new Date().toISOString();
+      const txDocId = String(orderData.paymentTransactionId ?? `pay_${orderId.slice(4)}`);
+      const txRef = ticketingDb.collection('paymentTransactions').doc(txDocId);
+
+      // Re-reserve inventory atomically if it was released when the prior attempt failed/expired
+      let reReserved = false;
+      await ticketingDb.runTransaction(async (tx) => {
+        const freshOrderSnap = await tx.get(orderRef);
+        const freshOrder = freshOrderSnap.data() ?? {};
+        if (freshOrder.inventoryReleased === true) {
+          const siteRef = ticketingDb.collection('sitePages').doc('published');
+          const siteSnap = await tx.get(siteRef);
+          const siteData = siteSnap.exists ? (siteSnap.data() ?? {}) : {};
+          const ticketedEvent = (siteData.ticketedEvent ?? undefined) as
+            | { id?: string; categories?: TicketCategory[] }
+            | undefined;
+          if (!ticketedEvent || ticketedEvent.id !== eventId || !Array.isArray(ticketedEvent.categories)) {
+            throw new PaymentPreparationError('TICKETED_EVENT_NOT_FOUND', 'This event is no longer available.', 404);
+          }
+          const targetCat = ticketedEvent.categories.find((c) => c.id === categoryId);
+          if (!targetCat || targetCat.availableQuantity < quantity) {
+            throw new PaymentPreparationError(
+              'INSUFFICIENT_TICKET_INVENTORY',
+              'Sorry, these tickets are no longer available for retry.',
+              409
+            );
+          }
+          tx.update(siteRef, {
+            ticketedEvent: {
+              ...ticketedEvent,
+              categories: ticketedEvent.categories.map((c) =>
+                c.id === categoryId
+                  ? { ...c, availableQuantity: c.availableQuantity - quantity }
+                  : c
+              ),
+            },
+            updatedAt: nowIso,
+          });
+          reReserved = true;
+        }
+      });
+
+      const retryCfOrderId = `${orderId}_r${nextRetryCount}`;
+      const reservationExpiresAt = new Date(Date.now() + RESERVATION_TTL_MS).toISOString();
+      const notifyUrl = cfg.webhookUrlBase
+        ? `${cfg.webhookUrlBase}/api/payments/cashfree/webhook`
+        : undefined;
+      const returnUrl = `${cfg.returnUrlBase}/ticket/status?order_id=${encodeURIComponent(orderId)}`;
+      const attendeeEmail = String(orderData.attendeeEmail ?? '');
+      const attendeeName = String(orderData.attendeeName ?? '');
+      const attendeePhone = String(orderData.attendeePhone ?? '');
+      const totalAmountInr = Number(orderData.totalAmountInr ?? 0);
+
+      try {
+        const cfOrder = await cashfreeApi.createOrder({
+          orderId: retryCfOrderId,
+          amountInr: totalAmountInr,
+          currency: 'INR',
+          customerId: `cust_${hashQrToken(attendeeEmail).slice(0, 20)}`,
+          customerName: attendeeName,
+          customerEmail: attendeeEmail,
+          customerPhone: attendeePhone,
+          returnUrl,
+          ...(notifyUrl ? { notifyUrl } : {}),
+          orderExpiryTime: reservationExpiresAt,
+          orderNote: `CHENAB Media retry #${nextRetryCount} for ${String(orderData.referenceId ?? orderId)}`,
+        });
+
+        if (!cfOrder.payment_session_id) {
+          throw new PaymentPreparationError(
+            'CASHFREE_SESSION_MISSING',
+            'Cashfree did not return a payment session ID for retry.',
+            502
+          );
+        }
+
+        await ticketingDb.runTransaction(async (tx) => {
+          tx.update(orderRef, {
+            status: 'pending' satisfies TicketOrderStatus,
+            paymentStatus: 'pending' satisfies PaymentTransactionStatus,
+            providerOrderId: cfOrder.order_id || retryCfOrderId,
+            cfOrderId: cfOrder.cf_order_id !== undefined ? String(cfOrder.cf_order_id) : '',
+            paymentSessionId: cfOrder.payment_session_id,
+            reservationExpiresAt: cfOrder.order_expiry_time || reservationExpiresAt,
+            inventoryReleased: false,
+            retryCount: nextRetryCount,
+            failureReason: '',
+            updatedAt: nowIso,
+          });
+          tx.update(txRef, {
+            provider: 'cashfree',
+            providerOrderId: cfOrder.order_id || retryCfOrderId,
+            status: 'pending' satisfies PaymentTransactionStatus,
+            reconciliationStatus: 'unreconciled',
+            failureReason: '',
+            updatedAt: nowIso,
+          });
+        });
+
+        res.json({
+          ok: true,
+          reusedSession: false,
+          orderId,
+          referenceId: String(orderData.referenceId ?? orderId),
+          paymentSessionId: cfOrder.payment_session_id,
+          environment: cfg.environment,
+          amountInr: totalAmountInr,
+          currency: 'INR',
+          reservationExpiresAt: cfOrder.order_expiry_time || reservationExpiresAt,
+        });
+      } catch (cfError) {
+        if (reReserved) {
+          await releasePendingOrderInventory(ticketingDb, {
+            orderId,
+            reason: 'Cashfree retry session creation failed.',
+            actorLabel: 'cashfree-retry-rollback',
+          });
+        }
+        throw cfError;
+      }
+    } catch (error) {
+      if (error instanceof PaymentPreparationError) {
+        res.status(error.statusCode).json({ code: error.code, error: error.message });
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 502,
+        code: 'TICKET_RETRY_FAILED',
+        message: 'Unable to start a payment retry right now.',
+        context: 'tickets-retry-order',
+        error,
       });
     }
   });
@@ -1296,6 +2349,232 @@ export async function createAppServer() {
     }
   });
 
+  app.get(
+    '/api/admin/cms/show/dependencies',
+    requireFirebaseAdmin,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const showId = typeof req.query.showId === 'string' ? req.query.showId.trim() : '';
+      if (showId && !isValidDocId(showId)) {
+        res.status(400).json({ error: 'Invalid show ID.' });
+        return;
+      }
+      try {
+        const dependencies = await inspectShowDependentRecordsAdminSdk({ showId });
+        res.json({ ok: true, showId, dependencies });
+      } catch (error) {
+        if (isPermissionDeniedError(error)) {
+          sendAdminSdkIamError(
+            res,
+            'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+          );
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CMS_SHOW_DEPENDENCY_CHECK_FAILED',
+          message: 'Failed to inspect show ticket and payment dependencies.',
+          context: 'cms-show-dependencies',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/cms/show/archive',
+    requireFirebaseAdmin,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await archiveTicketedShowAdminSdk({
+          actor: req.adminActor!,
+        });
+        res.json({
+          ok: true,
+          archived: true,
+          ticketedEvent: result.ticketedEvent,
+          previousTitle: result.previousTitle,
+          firestoreSynced: true,
+        });
+      } catch (error) {
+        if (error instanceof MediaForbiddenError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
+        if (error instanceof Error && error.message === 'SHOW_NOT_FOUND') {
+          res.status(404).json({ error: 'No active show found to archive.' });
+          return;
+        }
+        if (isPermissionDeniedError(error)) {
+          sendAdminSdkIamError(
+            res,
+            'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+          );
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CMS_SHOW_ARCHIVE_FAILED',
+          message: 'Failed to archive show.',
+          context: 'cms-show-archive',
+          error,
+        });
+      }
+    }
+  );
+
+  app.delete('/api/admin/cms/show', requireFirebaseAdmin, async (req: AuthenticatedRequest, res) => {
+    if (req.adminActor!.role === 'editor') {
+      res.status(403).json({
+        error: 'Editors are not permitted to delete live show details.',
+      });
+      return;
+    }
+
+    try {
+      const result = await deleteTicketedShowAdminSdk({
+        actor: req.adminActor!,
+      });
+      res.json({
+        ok: true,
+        deleted: true,
+        ticketedEvent: result.ticketedEvent,
+        previousTitle: result.previousTitle,
+        firestoreSynced: true,
+      });
+    } catch (error) {
+      if (error instanceof ShowHasDependentRecordsError) {
+        res.status(error.status).json({
+          ok: false,
+          code: error.code,
+          error: error.message,
+          dependencies: error.dependencies,
+        });
+        return;
+      }
+      if (error instanceof MediaForbiddenError) {
+        res.status(error.status).json({ code: error.code, error: error.message });
+        return;
+      }
+      if (isPermissionDeniedError(error)) {
+        sendAdminSdkIamError(
+          res,
+          'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+        );
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'CMS_SHOW_DELETE_FAILED',
+        message: 'Failed to delete live show details.',
+        context: 'cms-show-delete',
+        error,
+      });
+    }
+  });
+
+  app.post(
+    '/api/admin/cms/events/cleanup/preview',
+    requireFirebaseAdmin,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const includeDrafts = req.body?.includeDrafts === true;
+      try {
+        const plan = await planActiveEventsCleanup({ includeDrafts });
+        res.json({
+          ok: true,
+          projectId: SERVER_FIREBASE_PROJECT_ID,
+          databaseId: SERVER_FIRESTORE_DATABASE_ID,
+          plan,
+        });
+      } catch (error) {
+        if (isPermissionDeniedError(error)) {
+          res.status(503).json({
+            ok: false,
+            code: 'ADMIN_SDK_IAM_REQUIRED',
+            error: `Server-side Firebase Admin SDK does not have Firestore IAM access on ${SERVER_FIREBASE_PROJECT_ID} to preview active events cleanup.`,
+          });
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'EVENTS_CLEANUP_PREVIEW_FAILED',
+          message: 'Failed to preview active events and shows cleanup.',
+          context: 'events-cleanup-preview',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/cms/events/cleanup/apply',
+    requireFirebaseAdmin,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.body?.confirmed !== true) {
+        res.status(400).json({
+          ok: false,
+          code: 'CLEANUP_CONFIRMATION_REQUIRED',
+          error: 'Explicit confirmation is required before running active events & shows cleanup.',
+        });
+        return;
+      }
+
+      const requestedProjectId =
+        typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      if (!requestedProjectId || requestedProjectId !== SERVER_FIREBASE_PROJECT_ID) {
+        res.status(400).json({
+          ok: false,
+          code: 'CLEANUP_PROJECT_MISMATCH',
+          error: `Cleanup target must explicitly match Firebase project "${SERVER_FIREBASE_PROJECT_ID}".`,
+        });
+        return;
+      }
+
+      const includeDrafts = req.body?.includeDrafts === true;
+      try {
+        // Recompute the plan server-side so stale/modified client payloads can never delete protected records.
+        const freshPlan = await planActiveEventsCleanup({ includeDrafts });
+        const result = await executeActiveEventsCleanup({
+          plan: freshPlan,
+          actor: req.adminActor!,
+          apply: true,
+          expectedProjectId: SERVER_FIREBASE_PROJECT_ID,
+        });
+        res.json({
+          ok: true,
+          ...result,
+        });
+      } catch (error) {
+        if (error instanceof AdminValidationError || error instanceof MediaForbiddenError) {
+          res.status(error.status).json({
+            ok: false,
+            code: error.code,
+            error: error.message,
+          });
+          return;
+        }
+        if (isPermissionDeniedError(error)) {
+          res.status(503).json({
+            ok: false,
+            code: 'ADMIN_SDK_IAM_REQUIRED',
+            error: `Server-side Firebase Admin SDK does not have Firestore IAM access on ${SERVER_FIREBASE_PROJECT_ID} to execute active events cleanup.`,
+          });
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'EVENTS_CLEANUP_APPLY_FAILED',
+          message: 'Failed to execute active events and shows cleanup.',
+          context: 'events-cleanup-apply',
+          error,
+        });
+      }
+    }
+  );
+
   app.put(
     '/api/admin/cms/site-content',
     requireFirebaseAdmin,
@@ -1395,6 +2674,15 @@ export async function createAppServer() {
           await deleteCmsEntityAdminSdk({ entityType, id, actor: req.adminActor! });
           res.json({ ok: true, deletedId: id, firestoreSynced: true });
         } catch (error) {
+          if (error instanceof ShowHasDependentRecordsError) {
+            res.status(error.status).json({
+              ok: false,
+              code: error.code,
+              error: error.message,
+              dependencies: error.dependencies,
+            });
+            return;
+          }
           if (error instanceof Error && error.message === 'ENTITY_NOT_FOUND') {
             res.status(404).json({ error: 'Record not found.' });
             return;
@@ -1415,6 +2703,125 @@ export async function createAppServer() {
     );
   }
 
+  const demoSubmitTimestamps = new Map<string, number[]>();
+  const DEMO_SUBMIT_WINDOW_MS = 15 * 60 * 1000;
+  const DEMO_SUBMIT_MAX_PER_WINDOW = 8;
+
+  app.post('/api/demos/submit', async (req, res) => {
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 80);
+    const now = Date.now();
+    const recent = (demoSubmitTimestamps.get(ip) ?? []).filter(
+      (ts) => now - ts < DEMO_SUBMIT_WINDOW_MS
+    );
+    if (recent.length >= DEMO_SUBMIT_MAX_PER_WINDOW) {
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Too many demo submissions from this connection. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const input = {
+      artistName: typeof body.artistName === 'string' ? body.artistName.trim() : '',
+      email: typeof body.email === 'string' ? body.email.trim() : '',
+      location: typeof body.location === 'string' ? body.location.trim() : '',
+      projectTitle: typeof body.projectTitle === 'string' ? body.projectTitle.trim() : '',
+      streamingLink: typeof body.streamingLink === 'string' ? body.streamingLink.trim() : '',
+      genreOrStyle: typeof body.genreOrStyle === 'string' ? body.genreOrStyle.trim() : '',
+      notes: typeof body.notes === 'string' ? body.notes.trim() : '',
+      rightsConfirmed: body.rightsConfirmed === true,
+    };
+
+    const validationErrors = validateDemoSubmission(input);
+    if (Object.keys(validationErrors).length > 0) {
+      res.status(400).json({
+        ok: false,
+        code: 'VALIDATION_FAILED',
+        error: Object.values(validationErrors)[0] || 'Invalid demo submission.',
+        errors: validationErrors,
+      });
+      return;
+    }
+
+    const rawRef =
+      typeof body.referenceId === 'string' && /^CHN-DEMO-[A-Z0-9-]+$/i.test(body.referenceId.trim())
+        ? body.referenceId.trim().toUpperCase().slice(0, 48)
+        : `CHN-DEMO-${now.toString(36).toUpperCase().slice(-5)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const submittedAt =
+      typeof body.submittedAt === 'string' && body.submittedAt.trim()
+        ? body.submittedAt.trim().slice(0, 40)
+        : new Date().toLocaleDateString('en-IN', {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+          });
+    const docId = `demo-${now}-${crypto.randomBytes(3).toString('hex')}`;
+
+    try {
+      let persistedViaServer = false;
+      if (body.alreadySaved !== true) {
+        try {
+          await adminDb.collection('demoSubmissions').doc(docId).set({
+            referenceId: rawRef,
+            artistName: input.artistName,
+            email: input.email,
+            location: input.location,
+            projectTitle: input.projectTitle,
+            streamingLink: input.streamingLink,
+            genreOrStyle: input.genreOrStyle,
+            notes: input.notes,
+            rightsConfirmed: true,
+            reviewStatus: 'new',
+            submittedAt,
+            createdAt: new Date(now).toISOString(),
+          });
+          persistedViaServer = true;
+        } catch (dbError) {
+          if (!isPermissionDeniedError(dbError)) {
+            throw dbError;
+          }
+        }
+      }
+
+      recent.push(now);
+      demoSubmitTimestamps.set(ip, recent);
+
+      const emailResults = await sendDemoSubmissionEmails(
+        {
+          referenceId: rawRef,
+          artistName: input.artistName,
+          email: input.email,
+          location: input.location,
+          projectTitle: input.projectTitle,
+          streamingLink: input.streamingLink,
+          genreOrStyle: input.genreOrStyle,
+          notes: input.notes,
+          submittedAt,
+        },
+        { env: serverEnv, fetchImpl: options?.resendFetch }
+      );
+
+      res.json({
+        ok: true,
+        id: docId,
+        referenceId: rawRef,
+        firestoreSynced: persistedViaServer || body.alreadySaved === true,
+        internalEmailSent: emailResults.internal.sent,
+        acknowledgementEmailSent: emailResults.acknowledgement.sent,
+      });
+    } catch (error) {
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'DEMO_SUBMIT_FAILED',
+        message: 'Could not process demo submission right now.',
+        context: 'demo-submit',
+        error,
+      });
+    }
+  });
+
   app.patch('/api/admin/demos/:id', requireFirebaseAdmin, async (req: AuthenticatedRequest, res) => {
     const id = req.params.id;
     if (!isValidDocId(id)) {
@@ -1424,6 +2831,7 @@ export async function createAppServer() {
     const reviewStatus = req.body?.reviewStatus as DemoReviewStatus;
     const reviewerNotes =
       typeof req.body?.reviewerNotes === 'string' ? req.body.reviewerNotes : undefined;
+    const sendEmail = req.body?.sendEmail === true;
 
     if (!VALID_DEMO_STATUSES.has(reviewStatus)) {
       res.status(400).json({ error: 'Invalid demo review status.' });
@@ -1437,7 +2845,33 @@ export async function createAppServer() {
         reviewerNotes,
         actor: req.adminActor!,
       });
-      res.json({ ok: true, firestoreSynced: true });
+
+      let emailSent = false;
+      let emailReason: string | undefined;
+      if (sendEmail && (reviewStatus === 'shortlisted' || reviewStatus === 'archived')) {
+        const snap = await adminDb.collection('demoSubmissions').doc(id).get();
+        if (snap.exists) {
+          const data = (snap.data() ?? {}) as Record<string, unknown>;
+          const toEmail = typeof data.email === 'string' ? data.email.trim() : '';
+          if (toEmail && isValidEmailAddress(toEmail)) {
+            const emailRes = await sendDemoReviewDecisionEmail(
+              {
+                referenceId: String(data.referenceId ?? id),
+                artistName: String(data.artistName ?? 'Artist'),
+                email: toEmail,
+                projectTitle: String(data.projectTitle ?? 'Demo Submission'),
+                decision: reviewStatus,
+                reviewerNotes,
+              },
+              { env: serverEnv, fetchImpl: options?.resendFetch }
+            );
+            emailSent = emailRes.sent;
+            emailReason = emailRes.reason;
+          }
+        }
+      }
+
+      res.json({ ok: true, firestoreSynced: true, emailSent, ...(emailReason ? { emailReason } : {}) });
     } catch (error) {
       if (isPermissionDeniedError(error)) {
         sendAdminSdkIamError(res, 'Preview Admin SDK IAM pending; using preview client Firestore sync.');
@@ -1543,6 +2977,21 @@ export async function createAppServer() {
         return;
       }
 
+      const parseOptionalFee = (value: unknown): number | undefined | null => {
+        if (value === undefined || value === null || value === '') return undefined;
+        const parsed = Number(value);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) return null;
+        return Math.round(parsed * 100) / 100;
+      };
+      const cashfreeProcessingFeeInr = parseOptionalFee(req.body?.cashfreeProcessingFeeInr);
+      const netSettlementInr = parseOptionalFee(req.body?.netSettlementInr);
+      if (cashfreeProcessingFeeInr === null || netSettlementInr === null) {
+        res.status(400).json({
+          error: 'Cashfree processing fee and net settlement must be valid amounts between 0 and 1,000,000 INR.',
+        });
+        return;
+      }
+
       try {
         await updatePaymentTransactionAdminSdk({
           id,
@@ -1551,6 +3000,8 @@ export async function createAppServer() {
           refundReferenceId,
           refundReason,
           refundNotes,
+          cashfreeProcessingFeeInr,
+          netSettlementInr,
           actor: req.adminActor!,
         });
         res.json({ ok: true, firestoreSynced: true });
@@ -1568,6 +3019,339 @@ export async function createAppServer() {
           code: 'PAYMENT_UPDATE_FAILED',
           message: 'Failed to update payment record.',
           context: 'payment-patch',
+          error,
+        });
+      }
+    }
+  );
+
+  // --- Cashfree Admin Refunds, Issued Tickets & QR Check-In Endpoints ---
+
+  app.post(
+    '/api/admin/payments/:id/refund',
+    requireAuth,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const txId = req.params.id;
+      if (!isValidDocId(txId)) {
+        res.status(400).json({ error: 'Invalid payment transaction ID.' });
+        return;
+      }
+      const cfg = getCashfree();
+      if (!cfg.configured) {
+        res.status(503).json({
+          code: 'CASHFREE_NOT_CONFIGURED',
+          error: 'Cashfree server credentials are required to initiate refunds.',
+        });
+        return;
+      }
+
+      const refundReason =
+        typeof req.body?.refundReason === 'string' ? req.body.refundReason.trim().slice(0, 250) : '';
+      const requestedAmountRaw =
+        req.body?.refundAmountInr !== undefined && req.body?.refundAmountInr !== ''
+          ? Number(req.body.refundAmountInr)
+          : undefined;
+
+      try {
+        const txRef = ticketingDb.collection('paymentTransactions').doc(txId);
+        const txSnap = await ticketingDb.runTransaction((tx) => tx.get(txRef));
+        if (!txSnap.exists) {
+          res.status(404).json({ error: 'Payment transaction not found.' });
+          return;
+        }
+        const txData = txSnap.data() ?? {};
+        if (txData.provider !== 'cashfree') {
+          res.status(400).json({ error: 'Only Cashfree transactions support automated gateway refunds.' });
+          return;
+        }
+        if (txData.status !== 'captured') {
+          res.status(409).json({ error: `Cannot refund a payment with status "${String(txData.status)}".` });
+          return;
+        }
+
+        const capturedPaise =
+          typeof txData.amountPaise === 'number' && Number.isInteger(txData.amountPaise)
+            ? txData.amountPaise
+            : Math.round(Number(txData.amountInr ?? 0) * 100);
+        const capturedAmount = capturedPaise / 100;
+        const refundAmountPaise =
+          requestedAmountRaw !== undefined ? Math.round(requestedAmountRaw * 100) : capturedPaise;
+        const refundAmountInr = refundAmountPaise / 100;
+        if (!Number.isFinite(refundAmountInr) || refundAmountPaise <= 0 || refundAmountPaise > capturedPaise) {
+          res.status(400).json({ error: `Refund amount must be between INR 0.01 and INR ${capturedAmount.toFixed(2)}.` });
+          return;
+        }
+
+        const orderId = String(txData.orderId ?? '');
+        const providerOrderId = String(txData.providerOrderId ?? orderId);
+        if (!orderId || !providerOrderId) {
+          res.status(400).json({ error: 'Payment transaction is missing linked order ID.' });
+          return;
+        }
+
+        const refundId =
+          typeof txData.refundReferenceId === 'string' && txData.refundReferenceId.trim()
+            ? txData.refundReferenceId.trim()
+            : `ref_${txId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`;
+
+        const cashfreeApi = getCashfreeApi();
+        const createdRefund = await cashfreeApi.createRefund({
+          orderId: providerOrderId,
+          refundId,
+          refundAmountInr,
+          refundNote: refundReason || `Admin refund by ${req.adminActor!.email}`,
+        });
+
+        let verifiedRefund = createdRefund;
+        try {
+          verifiedRefund = await cashfreeApi.getRefund(providerOrderId, createdRefund.refund_id || refundId);
+        } catch {
+          // Use createRefund response if immediate poll is unavailable
+        }
+
+        const applied = await applyVerifiedRefundToOrder(ticketingDb, {
+          orderId,
+          transactionId: txId,
+          refundId: verifiedRefund.refund_id || refundId,
+          refundStatus: verifiedRefund.refund_status,
+          refundAmountInr: Number(verifiedRefund.refund_amount ?? refundAmountInr),
+          refundReason,
+          actorEmail: req.adminActor!.email,
+          actorUid: req.adminActor!.uid,
+          actorRole: req.adminActor!.role,
+        });
+
+        res.json({
+          ok: true,
+          refundId: verifiedRefund.refund_id || refundId,
+          refundStatus: verifiedRefund.refund_status,
+          ...applied,
+        });
+      } catch (error) {
+        if (error instanceof PaymentPreparationError) {
+          res.status(error.statusCode).json({ code: error.code, error: error.message });
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 502,
+          code: 'CASHFREE_REFUND_FAILED',
+          message: 'Failed to initiate or verify Cashfree refund.',
+          context: 'admin-cashfree-refund',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/payments/:id/sync-refund',
+    requireAuth,
+    requireRoles('super_admin', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const txId = req.params.id;
+      if (!isValidDocId(txId)) {
+        res.status(400).json({ error: 'Invalid payment transaction ID.' });
+        return;
+      }
+      const cfg = getCashfree();
+      if (!cfg.configured) {
+        res.status(503).json({
+          code: 'CASHFREE_NOT_CONFIGURED',
+          error: 'Cashfree server credentials are required to verify refunds.',
+        });
+        return;
+      }
+      try {
+        const txRef = ticketingDb.collection('paymentTransactions').doc(txId);
+        const txSnap = await ticketingDb.runTransaction((tx) => tx.get(txRef));
+        if (!txSnap.exists) {
+          res.status(404).json({ error: 'Payment transaction not found.' });
+          return;
+        }
+        const txData = txSnap.data() ?? {};
+        const orderId = String(txData.orderId ?? '');
+        const providerOrderId = String(txData.providerOrderId ?? orderId);
+        const refundId = typeof txData.refundReferenceId === 'string' ? txData.refundReferenceId.trim() : '';
+        if (!refundId || !orderId) {
+          res.status(400).json({ error: 'No Cashfree refund ID is linked to this payment.' });
+          return;
+        }
+
+        const verifiedRefund = await getCashfreeApi().getRefund(providerOrderId, refundId);
+        const applied = await applyVerifiedRefundToOrder(ticketingDb, {
+          orderId,
+          transactionId: txId,
+          refundId: verifiedRefund.refund_id || refundId,
+          refundStatus: verifiedRefund.refund_status,
+          refundAmountInr: Number(verifiedRefund.refund_amount ?? txData.refundAmountInr ?? txData.amountInr ?? 0),
+          refundReason: typeof txData.refundReason === 'string' ? txData.refundReason : undefined,
+          actorEmail: req.adminActor!.email,
+          actorUid: req.adminActor!.uid,
+          actorRole: req.adminActor!.role,
+        });
+
+        res.json({
+          ok: true,
+          refundId: verifiedRefund.refund_id || refundId,
+          refundStatus: verifiedRefund.refund_status,
+          ...applied,
+        });
+      } catch (error) {
+        if (error instanceof PaymentPreparationError) {
+          res.status(error.statusCode).json({ code: error.code, error: error.message });
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 502,
+          code: 'CASHFREE_REFUND_SYNC_FAILED',
+          message: 'Failed to verify refund status with Cashfree.',
+          context: 'admin-cashfree-refund-sync',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/tickets/verify-qr',
+    requireAuth,
+    requireRoles('super_admin', 'admin', 'editor'),
+    async (req: AuthenticatedRequest, res) => {
+      const qrToken = typeof req.body?.qrToken === 'string' ? req.body.qrToken : '';
+      const checkIn = req.body?.checkIn !== false;
+      try {
+        const result = await verifyAndCheckInTicketByQr(ticketingDb, {
+          qrToken,
+          checkIn,
+          actorEmail: req.adminActor!.email,
+          actorUid: req.adminActor!.uid,
+          actorRole: req.adminActor!.role,
+        });
+        if (!result.ok) {
+          res.status(result.status).json(result);
+          return;
+        }
+        res.json(result);
+      } catch (error) {
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'TICKET_QR_VERIFY_FAILED',
+          message: 'Unable to verify QR ticket right now.',
+          context: 'admin-ticket-verify-qr',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/tickets/lookup-phone',
+    requireAuth,
+    requireRoles('super_admin', 'admin', 'editor'),
+    async (req: AuthenticatedRequest, res) => {
+      const phone = typeof req.body?.phone === 'string' ? req.body.phone : '';
+      try {
+        const result = await lookupBookingsByPhone(ticketingDb, phone);
+        if (!result.ok) {
+          res.status(result.status).json(result);
+          return;
+        }
+        res.json(result);
+      } catch (error) {
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'TICKET_PHONE_LOOKUP_FAILED',
+          message: 'Unable to look up bookings by mobile number right now.',
+          context: 'admin-ticket-lookup-phone',
+          error,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/tickets/check-in',
+    requireAuth,
+    requireRoles('super_admin', 'admin', 'editor'),
+    async (req: AuthenticatedRequest, res) => {
+      const ticketId = typeof req.body?.ticketId === 'string' ? req.body.ticketId : '';
+      try {
+        const result = await checkInTicketById(ticketingDb, {
+          ticketId,
+          actorEmail: req.adminActor!.email,
+          actorUid: req.adminActor!.uid,
+          actorRole: req.adminActor!.role,
+        });
+        if (!result.ok) {
+          res.status(result.status).json(result);
+          return;
+        }
+        res.json(result);
+      } catch (error) {
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'TICKET_CHECKIN_FAILED',
+          message: 'Unable to check in this ticket right now.',
+          context: 'admin-ticket-check-in',
+          error,
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/tickets/checkins',
+    requireAuth,
+    requireRoles('super_admin', 'admin', 'editor'),
+    async (_req: AuthenticatedRequest, res) => {
+      try {
+        const tickets = await listRecentCheckIns(ticketingDb, 50);
+        res.json({ ok: true, tickets });
+      } catch (error) {
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'TICKET_CHECKINS_HISTORY_FAILED',
+          message: 'Unable to load check-in history right now.',
+          context: 'admin-ticket-checkins',
+          error,
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/tickets/:orderId/issued',
+    requireAuth,
+    requireRoles('super_admin', 'admin', 'editor'),
+    async (req: AuthenticatedRequest, res) => {
+      const orderId = req.params.orderId;
+      if (!isValidDocId(orderId)) {
+        res.status(400).json({ error: 'Invalid order ID.' });
+        return;
+      }
+      try {
+        const col = ticketingDb.collection('issuedTickets');
+        if (!col.where) {
+          res.json({ tickets: [] });
+          return;
+        }
+        const snap = await col.where('orderId', '==', orderId).get();
+        const tickets: IssuedTicketRecord[] = snap.docs
+          .map((d) => {
+            const raw = d.data() ?? {};
+            const { qrTokenHash: _omit, ...rest } = raw;
+            void _omit;
+            return { ...(rest as unknown as IssuedTicketRecord), id: d.id };
+          })
+          .sort((a, b) => a.seatNumber - b.seatNumber);
+        res.json({ tickets });
+      } catch (error) {
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'ISSUED_TICKETS_LOAD_FAILED',
+          message: 'Failed to load issued tickets for this booking.',
+          context: 'admin-issued-tickets',
           error,
         });
       }
@@ -1723,8 +3507,8 @@ export async function createAppServer() {
 
   // --- Vite Dev Middleware / Production Static Hosting ---
 
-  if (process.env.DISABLE_VITE_MIDDLEWARE !== 'true') {
-    if (process.env.NODE_ENV !== 'production') {
+  if (serverEnv.DISABLE_VITE_MIDDLEWARE !== 'true') {
+    if (serverEnv.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },

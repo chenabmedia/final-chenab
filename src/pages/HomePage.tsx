@@ -4,6 +4,7 @@ import { ArtistModal } from '../components/ArtistModal';
 import { MediaFrame } from '../components/MediaFrame';
 import { ReleaseModal } from '../components/ReleaseModal';
 import { useCms } from '../lib/cmsContext';
+import { getCombinedDisplayEvents } from '../lib/cmsShowHelpers';
 import { buildImageKitSrcSet, buildOptimizedImageUrl, isSafeImageUrl } from '../lib/imagekit';
 import { Link } from '../lib/router';
 import type { ArtistProfile, ReleaseItem } from '../types/domain';
@@ -20,7 +21,8 @@ export function HomePage() {
     ? buildOptimizedImageUrl(cms.homepageHero.imageUrl, { width: 1920, quality: 'auto', format: 'auto' })
     : '';
   const heroSrcSet = buildImageKitSrcSet(cms.homepageHero.imageUrl, [640, 1280, 1920]);
-  const eventShowcasePoster = cms.ticketedEvent?.posterImage || cms.events[0]?.posterImage;
+  const displayEvents = getCombinedDisplayEvents(cms);
+  const eventShowcasePoster = cms.ticketedEvent?.posterImage || displayEvents[0]?.posterImage;
 
   return (
     <>
@@ -310,14 +312,14 @@ export function HomePage() {
             </Link>
           </div>
 
-          {cms.events.length > 0 ? (
+          {displayEvents.length > 0 ? (
             <div className="mt-10 grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-stretch">
               <div className="lg:col-span-4">
                 <MediaFrame
                   src={eventShowcasePoster}
-                  alt={`${cms.ticketedEvent?.title || cms.events[0].title} event poster`}
+                  alt={`${cms.ticketedEvent?.title || displayEvents[0].title} event poster`}
                   aspectClass="aspect-[3/4]"
-                  plateLabel={cms.ticketedEvent?.title || cms.events[0].title}
+                  plateLabel={cms.ticketedEvent?.title || displayEvents[0].title}
                   plateSublabel="Event Poster"
                   className="lg:h-full"
                 />
@@ -325,7 +327,7 @@ export function HomePage() {
 
               <div className="lg:col-span-8">
                 <div className="divide-y divide-[#222222] border-t border-b border-[#222222]">
-                  {cms.events.map((eventItem) => (
+                  {displayEvents.map((eventItem) => (
                     <article
                       key={eventItem.id}
                       className="grid grid-cols-1 gap-4 py-7 sm:grid-cols-12 sm:items-center"

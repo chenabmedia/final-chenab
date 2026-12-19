@@ -70,6 +70,16 @@ export const ROUTE_METADATA: Record<string, RouteSeoMeta> = {
     title: 'Event Tickets — CHENAB Media',
     description: 'Official ticket categories and venue details for CHENAB Media live events.',
   },
+  '/ticket/status': {
+    path: '/ticket/status',
+    title: 'Booking Status — CHENAB Media',
+    description: 'Server-verified ticket booking status and confirmation details for CHENAB Media events.',
+  },
+  '/gate': {
+    path: '/gate',
+    title: 'Gate Verification — CHENAB Media',
+    description: 'Staff ticket QR scanning, booking lookup, and check-in portal for CHENAB Media live events.',
+  },
   '/admin': {
     path: '/admin',
     title: 'Admin Portal — CHENAB Media',

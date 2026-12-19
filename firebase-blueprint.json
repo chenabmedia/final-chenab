@@ -191,7 +191,17 @@
         "categoryName": { "type": "string", "maxLength": 120 },
         "quantity": { "type": "number" },
         "unitPriceInr": { "type": "number" },
+        "unitPricePaise": { "type": "number" },
+        "subtotalInr": { "type": "number" },
+        "subtotalPaise": { "type": "number" },
+        "convenienceFeeEnabled": { "type": "boolean" },
+        "convenienceFeeType": { "type": "string", "enum": ["fixed", "percentage"] },
+        "convenienceFeeApplication": { "type": "string", "enum": ["per_ticket", "per_booking"] },
+        "convenienceFeeValue": { "type": "number" },
+        "convenienceFeeInr": { "type": "number" },
+        "convenienceFeePaise": { "type": "number" },
         "totalAmountInr": { "type": "number" },
+        "totalAmountPaise": { "type": "number" },
         "currency": { "type": "string", "enum": ["INR"] },
         "attendeeName": { "type": "string", "maxLength": 120 },
         "attendeeEmail": { "type": "string", "maxLength": 160 },
@@ -217,7 +227,14 @@
         "provider": { "type": "string", "maxLength": 64 },
         "providerOrderId": { "type": "string", "maxLength": 128 },
         "providerPaymentId": { "type": "string", "maxLength": 128 },
+        "ticketSubtotalInr": { "type": "number" },
+        "ticketSubtotalPaise": { "type": "number" },
+        "convenienceFeeInr": { "type": "number" },
+        "convenienceFeePaise": { "type": "number" },
         "amountInr": { "type": "number" },
+        "amountPaise": { "type": "number" },
+        "cashfreeProcessingFeeInr": { "type": "number" },
+        "netSettlementInr": { "type": "number" },
         "currency": { "type": "string", "enum": ["INR"] },
         "status": { "type": "string", "enum": ["pending", "authorized", "captured", "failed", "refund_requested", "refunded"] },
         "reconciliationStatus": { "type": "string", "enum": ["unreconciled", "matched", "mismatch", "resolved"] },
@@ -230,6 +247,34 @@
         "updatedBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["id", "orderId", "orderReferenceId", "provider", "providerOrderId", "providerPaymentId", "amountInr", "currency", "status", "reconciliationStatus", "customerEmail", "createdAt", "updatedAt"]
+    },
+    "IssuedTicket": {
+      "title": "IssuedTicket",
+      "description": "Individual issued event ticket with SHA-256 QR token hash (never raw token). Managed strictly by backend Admin SDK.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderReferenceId": { "type": "string", "maxLength": 64 },
+        "paymentTransactionId": { "type": "string", "maxLength": 128 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventTitle": { "type": "string", "maxLength": 180 },
+        "eventDate": { "type": "string", "maxLength": 100 },
+        "venueName": { "type": "string", "maxLength": 180 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "seatNumber": { "type": "number" },
+        "attendeeName": { "type": "string", "maxLength": 120 },
+        "attendeeEmail": { "type": "string", "maxLength": 160 },
+        "qrTokenHash": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["valid", "checked_in", "cancelled", "refunded"] },
+        "checkedInAt": { "type": "string", "format": "date-time" },
+        "checkedInBy": { "type": "string", "maxLength": 128 },
+        "refundedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "orderReferenceId", "paymentTransactionId", "eventId", "categoryId", "categoryName", "seatNumber", "attendeeName", "attendeeEmail", "qrTokenHash", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -272,6 +317,10 @@
     "/paymentTransactions/{transactionId}": {
       "schema": { "$ref": "#/entities/PaymentTransaction" },
       "description": "Payment transaction and refund reconciliation ledger; admin-only read and reconciliation/refund tracking updates."
+    },
+    "/issuedTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/IssuedTicket" },
+      "description": "Issued digital QR tickets storing only SHA-256 token hashes; admin-only read, trusted backend writes only."
     }
   }
 }

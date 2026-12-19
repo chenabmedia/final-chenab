@@ -88,13 +88,19 @@ export function buildProviderNeutralOrderIntent(
   summary: TicketOrderSummary,
   provider: PaymentProviderId | null = null
 ): TicketPaymentOrderIntent {
+  const payableInr =
+    summary.totalAmountInr !== undefined ? summary.totalAmountInr : summary.subtotalInr;
+  const payablePaise =
+    summary.totalAmountPaise !== undefined
+      ? summary.totalAmountPaise
+      : Math.round(payableInr * 100);
   return {
     provider,
     eventId,
     categoryId: booking.categoryId,
     quantity: summary.quantity,
-    amountInr: summary.subtotalInr,
-    amountSubunitsPaise: summary.subtotalInr * 100,
+    amountInr: payableInr,
+    amountSubunitsPaise: payablePaise,
     currency: 'INR',
     attendeeName: booking.attendeeName.trim(),
     attendeeEmail: booking.attendeeEmail.trim(),
@@ -137,3 +143,37 @@ function readClientPaymentConfig(): PaymentGatewayClientConfig {
     };
   }
 }
+
+export interface ServerPaymentConfig {
+  provider: 'cashfree' | null;
+  environment: 'sandbox' | 'production';
+  configured: boolean;
+  checkoutEnabled: boolean;
+  mode: PaymentGatewayMode;
+  message: string;
+}
+
+export async function fetchServerPaymentConfig(): Promise<ServerPaymentConfig | null> {
+  try {
+    const { resolveApiUrl } = await import('../apiUrl');
+    const response = await fetch(resolveApiUrl('/api/tickets/config'), {
+      cache: 'no-store',
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as Partial<ServerPaymentConfig>;
+    return {
+      provider: data.provider === 'cashfree' ? 'cashfree' : null,
+      environment: data.environment === 'production' ? 'production' : 'sandbox',
+      configured: Boolean(data.configured),
+      checkoutEnabled: Boolean(data.checkoutEnabled),
+      mode: data.mode === 'configured' ? 'configured' : 'approval-pending',
+      message:
+        typeof data.message === 'string' && data.message.trim()
+          ? data.message
+          : unselectedPaymentGatewayAdapter.getStatus().message,
+    };
+  } catch {
+    return null;
+  }
+}
+

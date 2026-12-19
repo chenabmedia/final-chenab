@@ -5,6 +5,7 @@ import {
   isSampleImageReference,
   isSampleRelease,
 } from './migrationFilter';
+import { normalizeConvenienceFeeConfig } from './ticketPricing';
 
 const EMPTY_TICKETED_EVENT: CmsState['ticketedEvent'] = {
   id: '',
@@ -20,6 +21,14 @@ const EMPTY_TICKETED_EVENT: CmsState['ticketedEvent'] = {
   categories: [],
   isSamplePlaceholder: false,
 };
+
+export function createEmptyTicketedEvent(): CmsState['ticketedEvent'] {
+  return {
+    ...EMPTY_TICKETED_EVENT,
+    bookingNotes: [],
+    categories: [],
+  };
+}
 
 export function createEmptyPublishedCmsState(): CmsState {
   return {
@@ -55,9 +64,10 @@ export function sanitizePublishedCmsForPublic(raw: CmsState | null | undefined):
 
   const heroIsSample = isSampleImageReference(raw.homepageHero?.mediaId, raw.homepageHero?.imageUrl);
   const aboutIsSample = isSampleImageReference(raw.aboutVisual?.mediaId, raw.aboutVisual?.imageUrl);
-  const ticketedIsSample =
+  const ticketedIsHidden =
     !raw.ticketedEvent ||
     raw.ticketedEvent.isSamplePlaceholder === true ||
+    raw.ticketedEvent.showStatus === 'Archive' ||
     /^chenab-live-sample-/i.test(raw.ticketedEvent.id ?? '') ||
     isSampleImageReference(raw.ticketedEvent.posterMediaId, raw.ticketedEvent.posterImage);
 
@@ -101,7 +111,7 @@ export function sanitizePublishedCmsForPublic(raw: CmsState | null | undefined):
         !isSampleEvent(ev) &&
         !isSampleImageReference(ev.posterMediaId, ev.posterImage)
     ),
-    ticketedEvent: ticketedIsSample
+    ticketedEvent: ticketedIsHidden
       ? { ...EMPTY_TICKETED_EVENT, bookingNotes: [], categories: [] }
       : {
           ...raw.ticketedEvent,
@@ -111,6 +121,9 @@ export function sanitizePublishedCmsForPublic(raw: CmsState | null | undefined):
           categories: Array.isArray(raw.ticketedEvent.categories)
             ? raw.ticketedEvent.categories
             : [],
+          ...(raw.ticketedEvent.convenienceFee !== undefined
+            ? { convenienceFee: normalizeConvenienceFeeConfig(raw.ticketedEvent.convenienceFee) }
+            : {}),
         },
     ...(raw.homepageContent ? { homepageContent: raw.homepageContent } : {}),
     ...(raw.aboutContent ? { aboutContent: raw.aboutContent } : {}),

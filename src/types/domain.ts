@@ -61,6 +61,17 @@ export interface EventItem {
   isSamplePlaceholder?: boolean;
 }
 
+export type ConvenienceFeeType = 'fixed' | 'percentage';
+
+export type ConvenienceFeeApplication = 'per_ticket' | 'per_booking';
+
+export interface ConvenienceFeeConfig {
+  enabled: boolean;
+  type: ConvenienceFeeType;
+  value: number;
+  application: ConvenienceFeeApplication;
+}
+
 export interface TicketCategory {
   id: string;
   name: string;
@@ -85,6 +96,7 @@ export interface TicketedEvent {
   posterImage: string;
   bookingNotes: string[];
   categories: TicketCategory[];
+  convenienceFee?: ConvenienceFeeConfig;
   isSamplePlaceholder?: boolean;
 }
 
@@ -130,6 +142,13 @@ export interface TicketOrderSummary {
   unitPriceInr: number;
   quantity: number;
   subtotalInr: number;
+  convenienceFeeEnabled?: boolean;
+  convenienceFeeType?: ConvenienceFeeType;
+  convenienceFeeApplication?: ConvenienceFeeApplication;
+  convenienceFeeValue?: number;
+  convenienceFeeInr?: number;
+  totalAmountInr?: number;
+  totalAmountPaise?: number;
   currency: 'INR';
 }
 

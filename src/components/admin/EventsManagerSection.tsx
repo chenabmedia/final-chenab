@@ -1,18 +1,30 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Plus, Search, Trash2 } from 'lucide-react';
+import { Archive, Plus, Search, Trash2 } from 'lucide-react';
 import {
+  archiveTicketedShowRecord,
   deleteCmsEntityRecord,
+  deleteTicketedShowRecord,
+  fetchTicketedShowDependencies,
   saveCmsEntityRecord,
   saveTicketedShowRecord,
+  ShowDependenciesError,
+  type ActiveEventsCleanupResult,
 } from '../../lib/adminApi';
 import {
   getEntityPublishActionConfig,
   slugifyEntityLabel,
   upsertEntityInCmsState,
 } from '../../lib/cmsPublishing';
+import {
+  formatDependentRecordsMessage,
+  getEventsAndShowsSummary,
+  hasTicketedShowContent,
+  type ShowDependentRecordsSummary,
+} from '../../lib/cmsShowHelpers';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type { EventStatus, TicketCategory } from '../../types/domain';
 import type { CmsEvent, CmsState, CmsTicketedEvent, MediaItem, PublishStatus } from '../../types/media';
+import { ActiveEventsCleanupPanel } from './ActiveEventsCleanupPanel';
 import { CmsImageField } from './CmsImageField';
 
 interface EventsManagerSectionProps {
@@ -29,6 +41,9 @@ interface EventsManagerSectionProps {
     nextCms: CmsState,
     meta: { showTitle: string; publishStatus: 'draft' | 'published' }
   ) => Promise<void> | void;
+  onShowArchived?: (nextCms: CmsState, archivedTitle: string) => Promise<void> | void;
+  onShowDeleted?: (nextCms: CmsState, deletedTitle: string) => Promise<void> | void;
+  onBulkCleanupApplied?: (result: ActiveEventsCleanupResult) => Promise<void> | void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
@@ -79,6 +94,7 @@ function cloneTicketedEvent(source: CmsTicketedEvent): CmsTicketedEvent {
     showStatus: source.showStatus ?? 'Announced',
     bookingNotes: [...(source.bookingNotes ?? [])],
     categories: (source.categories ?? []).map((c) => ({ ...c })),
+    ...(source.convenienceFee ? { convenienceFee: { ...source.convenienceFee } } : {}),
   };
 }
 
@@ -90,6 +106,9 @@ export function EventsManagerSection({
   onDraftSaved,
   onEntitySaved,
   onShowSaved,
+  onShowArchived,
+  onShowDeleted,
+  onBulkCleanupApplied,
   onLibraryChanged,
 }: EventsManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
@@ -108,6 +127,12 @@ export function EventsManagerSection({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [archivingShow, setArchivingShow] = useState(false);
+  const [confirmArchiveShow, setConfirmArchiveShow] = useState(false);
+  const [deletingShow, setDeletingShow] = useState(false);
+  const [confirmDeleteShow, setConfirmDeleteShow] = useState(false);
+  const [showDependencies, setShowDependencies] = useState<ShowDependentRecordsSummary | null>(null);
+  const [loadingDependencies, setLoadingDependencies] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -146,7 +171,38 @@ export function EventsManagerSection({
     canManageLifecycle,
   });
 
-  const hasExistingShow = Boolean(cms.ticketedEvent?.title?.trim());
+  const eventsSummary = useMemo(() => getEventsAndShowsSummary(cms), [cms]);
+  const hasExistingShow = eventsSummary.hasShow;
+  const isShowArchived = eventsSummary.isShowArchived;
+  const hasClearableShow = hasTicketedShowContent(cms.ticketedEvent);
+  const currentShowId = cms.ticketedEvent?.id?.trim() || '';
+
+  useEffect(() => {
+    if (!canManageLifecycle || !hasClearableShow || !currentShowId) {
+      setShowDependencies(null);
+      setLoadingDependencies(false);
+      return;
+    }
+    let active = true;
+    setLoadingDependencies(true);
+    void getToken()
+      .then((token) => {
+        if (!token) return null;
+        return fetchTicketedShowDependencies(token, actor, currentShowId);
+      })
+      .then((deps) => {
+        if (active && deps) setShowDependencies(deps);
+      })
+      .catch(() => {
+        if (active) setShowDependencies(null);
+      })
+      .finally(() => {
+        if (active) setLoadingDependencies(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [actor, canManageLifecycle, currentShowId, getToken, hasClearableShow, subTab]);
 
   const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,6 +397,7 @@ export function EventsManagerSection({
       }
 
       setTicketedForm(cloneTicketedEvent(saved.ticketedEvent));
+      setConfirmDeleteShow(false);
       setNotice(
         saved.publishStatus === 'published'
           ? hasExistingShow
@@ -352,6 +409,77 @@ export function EventsManagerSection({
       setError(err instanceof Error ? err.message : 'Failed to save show details.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleArchiveTicketedShow = async () => {
+    if (!canManageLifecycle) return;
+    setArchivingShow(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const token = await getToken();
+      if (!token) throw new Error('Administrator session expired. Please sign in again.');
+      const archived = await archiveTicketedShowRecord(token, actor);
+      const nextCms: CmsState = {
+        ...cms,
+        ticketedEvent: archived.ticketedEvent,
+        updatedBy: actor.email,
+        updatedAt: new Date().toISOString(),
+      };
+      if (onShowArchived) {
+        await onShowArchived(nextCms, archived.previousTitle);
+      } else {
+        onDraftSaved(nextCms);
+      }
+      setTicketedForm(cloneTicketedEvent(archived.ticketedEvent));
+      setConfirmArchiveShow(false);
+      setConfirmDeleteShow(false);
+      setNotice(
+        `Archived show "${archived.previousTitle}". Removed from public listings while preserving all ticket and payment records.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to archive show.');
+    } finally {
+      setArchivingShow(false);
+    }
+  };
+
+  const handleDeleteTicketedShow = async () => {
+    if (!canManageLifecycle) return;
+    setDeletingShow(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const token = await getToken();
+      if (!token) throw new Error('Administrator session expired. Please sign in again.');
+      const deleted = await deleteTicketedShowRecord(token, actor);
+      const nextCms: CmsState = {
+        ...cms,
+        ticketedEvent: deleted.ticketedEvent,
+        updatedBy: actor.email,
+        updatedAt: new Date().toISOString(),
+      };
+      if (onShowDeleted) {
+        await onShowDeleted(nextCms, deleted.previousTitle);
+      } else {
+        onDraftSaved(nextCms);
+      }
+      setTicketedForm(cloneTicketedEvent(deleted.ticketedEvent));
+      setShowDependencies(null);
+      setConfirmDeleteShow(false);
+      setConfirmArchiveShow(false);
+      setNotice(`Deleted live show "${deleted.previousTitle}".`);
+    } catch (err) {
+      if (err instanceof ShowDependenciesError) {
+        setShowDependencies(err.dependencies);
+        setConfirmDeleteShow(false);
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to delete live show.');
+      }
+    } finally {
+      setDeletingShow(false);
     }
   };
 
@@ -393,6 +521,8 @@ export function EventsManagerSection({
             type="button"
             onClick={() => {
               setSubTab('events');
+              setConfirmDeleteShow(false);
+              setConfirmArchiveShow(false);
               setNotice(null);
               setError(null);
             }}
@@ -408,6 +538,7 @@ export function EventsManagerSection({
             type="button"
             onClick={() => {
               setSubTab('shows');
+              setConfirmDelete(false);
               setNotice(null);
               setError(null);
             }}
@@ -417,10 +548,29 @@ export function EventsManagerSection({
                 : 'border border-[#262626] bg-[#0D0D0D] text-[#999999] hover:border-[#3D3D3D] hover:text-[#F5F5F5]'
             }`}
           >
-            Shows &amp; Tickets ({ticketedForm.categories.length})
+            Shows &amp; Tickets ({eventsSummary.hasShow ? '1' : '0'})
           </button>
         </div>
       </div>
+
+      {canManageLifecycle ? (
+        <ActiveEventsCleanupPanel
+          getToken={getToken}
+          onCleanupApplied={async (result) => {
+            setConfirmDelete(false);
+            setConfirmArchiveShow(false);
+            setConfirmDeleteShow(false);
+            setShowDependencies(null);
+            setIsNew(false);
+            if (onBulkCleanupApplied) {
+              await onBulkCleanupApplied(result);
+            }
+            setNotice(
+              `Bulk cleanup finished: ${result.summary.deleted} deleted, ${result.summary.archived} archived/unpublished, ${result.summary.skipped} skipped.`
+            );
+          }}
+        />
+      ) : null}
 
       {notice ? (
         <p
@@ -502,8 +652,25 @@ export function EventsManagerSection({
               {filteredEvents.length === 0 ? (
                 <div className="rounded-xl border border-[#202020] bg-[#0D0D0D] p-8 text-center">
                   <p className="text-sm text-[#BBBBBB]">
-                    {cms.events.length === 0 ? 'No events yet.' : 'No events match this filter.'}
+                    {cms.events.length === 0
+                      ? 'No scheduled event listings yet.'
+                      : 'No events match this filter.'}
                   </p>
+                  {cms.events.length === 0 && eventsSummary.hasShow ? (
+                    <div className="mt-4 space-y-2.5 border-t border-[#1E1E1E] pt-4">
+                      <p className="text-xs text-[#888888]">
+                        1 {eventsSummary.isShowArchived ? 'archived' : 'live'} show (&ldquo;
+                        {cms.ticketedEvent.title}&rdquo;) is stored under Shows &amp; Tickets.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSubTab('shows')}
+                        className="min-h-[34px] rounded-md border border-[#2E2E2E] px-3.5 py-1.5 font-mono text-[10px] tracking-[0.1em] text-[#F5F5F5] uppercase hover:border-[#F5F5F5]"
+                      >
+                        Open Shows &amp; Tickets
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 filteredEvents.map((ev) => {
@@ -820,15 +987,127 @@ export function EventsManagerSection({
           onSubmit={handleSaveTicketedShowcase}
           className="space-y-6 rounded-xl border border-[#222222] bg-[#0D0D0D] p-6 sm:p-7"
         >
-          <div className="border-b border-[#1E1E1E] pb-5">
-            <h2 className="font-display text-xl font-medium text-[#F5F5F5]">
-              Featured Show &amp; Tickets
-            </h2>
-            <p className="mt-1 text-xs text-[#777777]">
-              Updates the live Tickets page directly with venue details, status, description, and
-              ticket tiers.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1E1E1E] pb-5">
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="font-display text-xl font-medium text-[#F5F5F5]">
+                  Featured Show &amp; Tickets
+                </h2>
+                {hasExistingShow ? (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                      isShowArchived ? STATUS_BADGE_CLASSES.archived : STATUS_BADGE_CLASSES.published
+                    }`}
+                  >
+                    {isShowArchived ? 'Archived' : 'Live'}
+                  </span>
+                ) : hasClearableShow ? (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase ${STATUS_BADGE_CLASSES.draft}`}
+                  >
+                    Draft
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 text-xs text-[#777777]">
+                {isShowArchived
+                  ? 'Hidden from public listings and new bookings. Ticket and payment history is preserved.'
+                  : `Updates the live Tickets page directly with venue details, status, description, and ${ticketedForm.categories.length} ticket ${ticketedForm.categories.length === 1 ? 'tier' : 'tiers'}.`}
+              </p>
+            </div>
+
+            {canManageLifecycle && hasClearableShow ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {!isShowArchived ? (
+                  confirmArchiveShow ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={archivingShow}
+                        onClick={() => void handleArchiveTicketedShow()}
+                        className="min-h-[34px] rounded-md bg-[#F5F5F5] px-3 py-1 font-mono text-[10px] font-semibold uppercase text-[#0A0A0A] disabled:opacity-50"
+                      >
+                        {archivingShow ? 'Archiving...' : 'Confirm Archive'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={archivingShow}
+                        onClick={() => setConfirmArchiveShow(false)}
+                        className="min-h-[34px] rounded-md border border-[#2E2E2E] px-3 py-1 font-mono text-[10px] uppercase text-[#CCCCCC]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmArchiveShow(true);
+                        setConfirmDeleteShow(false);
+                      }}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#2A2A2A] px-3 py-1.5 font-mono text-[10px] uppercase text-[#CCCCCC] hover:border-[#F5F5F5] hover:text-[#F5F5F5]"
+                    >
+                      <Archive className="h-3 w-3" aria-hidden="true" />
+                      <span>Archive Show</span>
+                    </button>
+                  )
+                ) : null}
+
+                {showDependencies?.hasDependencies ? (
+                  <span
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#222222] bg-[#0A0A0A] px-3 py-1.5 font-mono text-[10px] uppercase text-[#666666]"
+                    title={formatDependentRecordsMessage(showDependencies)}
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Delete Locked</span>
+                  </span>
+                ) : confirmDeleteShow ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={deletingShow || loadingDependencies}
+                      onClick={() => void handleDeleteTicketedShow()}
+                      className="min-h-[34px] rounded-md bg-[#F5F5F5] px-3 py-1 font-mono text-[10px] font-semibold uppercase text-[#0A0A0A] disabled:opacity-50"
+                    >
+                      {deletingShow ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingShow}
+                      onClick={() => setConfirmDeleteShow(false)}
+                      className="min-h-[34px] rounded-md border border-[#2E2E2E] px-3 py-1 font-mono text-[10px] uppercase text-[#CCCCCC]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={loadingDependencies}
+                    onClick={() => {
+                      setConfirmDeleteShow(true);
+                      setConfirmArchiveShow(false);
+                    }}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#2A2A2A] px-3 py-1.5 font-mono text-[10px] uppercase text-[#999999] hover:border-[#F5F5F5] hover:text-[#F5F5F5] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>{loadingDependencies ? 'Checking...' : 'Delete Live Show'}</span>
+                  </button>
+                )}
+              </div>
+            ) : null}
           </div>
+
+          {canManageLifecycle && hasClearableShow && showDependencies?.hasDependencies ? (
+            <div className="rounded-lg border border-[#2C2C2C] bg-[#101010] px-4 py-3 text-xs text-[#CCCCCC]">
+              <p className="font-mono text-[10px] tracking-[0.12em] text-[#F5F5F5] uppercase">
+                Historical Records Protected
+              </p>
+              <p className="mt-1 leading-relaxed text-[#AAAAAA]">
+                {formatDependentRecordsMessage(showDependencies)}
+              </p>
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
             <div className="sm:col-span-2">

@@ -46,7 +46,12 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
-import { createEmptyPublishedCmsState } from './cmsEmptyState';
+import { createEmptyPublishedCmsState, createEmptyTicketedEvent } from './cmsEmptyState';
+import {
+  formatDependentRecordsMessage,
+  hasTicketedShowContent,
+  type ShowDependentRecordsSummary,
+} from './cmsShowHelpers';
 import {
   findSamplePlaceholderIdsInCms,
   isSampleArtist,
@@ -414,17 +419,30 @@ export async function fetchAdminWorkspaceClient(): Promise<{
       })
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
+    const draftRaw = draftSnap.exists() ? (draftSnap.data() as Record<string, unknown>) : null;
+    const publishedRaw = publishedSnap.exists()
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : null;
+    const emptyCms = createEmptyPublishedCmsState();
+
     const buildSite = (
-      snap: typeof draftSnap,
-      onlyPublished: boolean
+      site: Record<string, unknown> | null,
+      onlyPublished: boolean,
+      fallbackSite?: Record<string, unknown> | null
     ): CmsState | null => {
-      if (!snap.exists()) return null;
-      const site = snap.data() as Record<string, unknown>;
+      if (!site) return null;
+      const siteTicketed = site.ticketedEvent as CmsState['ticketedEvent'] | undefined;
+      const fallbackTicketed = fallbackSite?.ticketedEvent as CmsState['ticketedEvent'] | undefined;
+      const resolvedTicketed =
+        onlyPublished || hasTicketedShowContent(siteTicketed) || !hasTicketedShowContent(fallbackTicketed)
+          ? (siteTicketed ?? emptyCms.ticketedEvent)
+          : fallbackTicketed!;
+
       return {
-        homepageHero: site.homepageHero as CmsState['homepageHero'],
-        aboutVisual: site.aboutVisual as CmsState['aboutVisual'],
+        homepageHero: (site.homepageHero as CmsState['homepageHero']) ?? emptyCms.homepageHero,
+        aboutVisual: (site.aboutVisual as CmsState['aboutVisual']) ?? emptyCms.aboutVisual,
         promotionalGraphics: (site.promotionalGraphics as CmsState['promotionalGraphics']) ?? [],
-        ticketedEvent: site.ticketedEvent as CmsState['ticketedEvent'],
+        ticketedEvent: resolvedTicketed,
         ...(site.homepageContent
           ? { homepageContent: site.homepageContent as CmsState['homepageContent'] }
           : {}),
@@ -445,6 +463,19 @@ export async function fetchAdminWorkspaceClient(): Promise<{
         updatedAt: serializeTimestamp(site.updatedAt),
       };
     };
+
+    const effectiveDraftSource: Record<string, unknown> | null =
+      draftRaw ??
+      publishedRaw ??
+      (allReleases.length > 0 || allArtists.length > 0 || allEvents.length > 0
+        ? {
+            homepageHero: emptyCms.homepageHero,
+            aboutVisual: emptyCms.aboutVisual,
+            promotionalGraphics: [],
+            ticketedEvent: emptyCms.ticketedEvent,
+            publishStatus: 'draft',
+          }
+        : null);
 
     const mediaItems = mediaSnap.docs
       .map((d) => ({ ...(d.data() as unknown as MediaItem), id: d.id }))
@@ -512,8 +543,8 @@ export async function fetchAdminWorkspaceClient(): Promise<{
         : null;
 
     return {
-      draftCms: buildSite(draftSnap, false) ?? buildSite(publishedSnap, false) ?? fallbackDraftCms,
-      publishedCms: buildSite(publishedSnap, true) ?? fallbackPublishedCms,
+      draftCms: buildSite(effectiveDraftSource, false, publishedRaw) ?? fallbackDraftCms,
+      publishedCms: buildSite(publishedRaw, true) ?? fallbackPublishedCms,
       mediaItems,
       demoSubmissions,
       ticketOrders,
@@ -974,6 +1005,266 @@ export async function saveTicketedShowClient(params: {
   }
 }
 
+export async function inspectShowDependentRecordsClient(
+  showId: string
+): Promise<ShowDependentRecordsSummary> {
+  const cleanShowId = showId.trim();
+  const checkedAt = new Date().toISOString();
+  if (!cleanShowId) {
+    return {
+      hasDependencies: false,
+      ticketOrders: 0,
+      paymentTransactions: 0,
+      issuedTickets: 0,
+      refunds: 0,
+      checkIns: 0,
+      checkedAt,
+    };
+  }
+  const firestore = requireDb(OperationType.LIST, 'ticketOrders');
+  try {
+    const [ordersSnap, issuedSnap] = await Promise.all([
+      getDocs(query(collection(firestore, 'ticketOrders'), where('eventId', '==', cleanShowId), limit(100))),
+      getDocs(query(collection(firestore, 'issuedTickets'), where('eventId', '==', cleanShowId), limit(100))),
+    ]);
+    const orderIds = ordersSnap.docs.map((d) => d.id);
+    const paymentTxIds = new Set<string>();
+    const refundKeys = new Set<string>();
+    const checkedInTicketOrderIds = new Set<string>();
+    let checkIns = 0;
+
+    for (const orderDoc of ordersSnap.docs) {
+      const data = orderDoc.data() as Record<string, unknown>;
+      if (data.status === 'refunded') refundKeys.add(`order:${orderDoc.id}`);
+      if (typeof data.paymentTransactionId === 'string' && data.paymentTransactionId.trim()) {
+        paymentTxIds.add(data.paymentTransactionId.trim());
+      }
+    }
+    for (const ticketDoc of issuedSnap.docs) {
+      const data = ticketDoc.data() as Record<string, unknown>;
+      if (data.status === 'refunded' || Boolean(data.refundedAt)) {
+        refundKeys.add(`ticket:${ticketDoc.id}`);
+      }
+      if (data.status === 'checked_in' || Boolean(data.checkedInAt)) {
+        checkIns += 1;
+        if (typeof data.orderId === 'string' && data.orderId.trim()) {
+          checkedInTicketOrderIds.add(data.orderId.trim());
+        }
+      }
+    }
+    for (const orderDoc of ordersSnap.docs) {
+      const data = orderDoc.data() as Record<string, unknown>;
+      if (data.status === 'checked_in' && !checkedInTicketOrderIds.has(orderDoc.id)) {
+        checkIns += 1;
+      }
+    }
+    for (let i = 0; i < orderIds.length; i += 30) {
+      const chunk = orderIds.slice(i, i + 30);
+      const txSnap = await getDocs(
+        query(collection(firestore, 'paymentTransactions'), where('orderId', 'in', chunk), limit(100))
+      );
+      for (const txDoc of txSnap.docs) {
+        paymentTxIds.add(txDoc.id);
+        const data = txDoc.data() as Record<string, unknown>;
+        if (
+          data.status === 'refunded' ||
+          (typeof data.refundStatus === 'string' && data.refundStatus.trim().length > 0) ||
+          (typeof data.refundReferenceId === 'string' && data.refundReferenceId.trim().length > 0)
+        ) {
+          refundKeys.add(`tx:${txDoc.id}`);
+        }
+      }
+    }
+    const ticketOrders = ordersSnap.docs.length;
+    const issuedTickets = issuedSnap.docs.length;
+    const paymentTransactions = paymentTxIds.size;
+    const refunds = refundKeys.size;
+    return {
+      hasDependencies: ticketOrders > 0 || paymentTransactions > 0 || issuedTickets > 0 || refunds > 0 || checkIns > 0,
+      ticketOrders,
+      paymentTransactions,
+      issuedTickets,
+      refunds,
+      checkIns,
+      checkedAt,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'ticketOrders');
+  }
+}
+
+export async function archiveTicketedShowClient(params: {
+  actor: ClientAdminActor;
+}): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  const { actor } = params;
+  if (actor.role === 'editor') {
+    throw new Error('Editors are not permitted to archive live show details.');
+  }
+  const firestore = requireDb(OperationType.WRITE, 'sitePages/published');
+  try {
+    const draftRef = doc(firestore, 'sitePages', 'draft');
+    const publishedRef = doc(firestore, 'sitePages', 'published');
+    const [draftSnap, publishedSnap] = await Promise.all([
+      getDoc(draftRef),
+      getDoc(publishedRef),
+    ]);
+    const draftPrev = draftSnap.exists() ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists()
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+    const pubShow = publishedPrev.ticketedEvent as CmsTicketedEvent | undefined;
+    const draftShow = draftPrev.ticketedEvent as CmsTicketedEvent | undefined;
+    const baseShow = hasTicketedShowContent(pubShow) ? pubShow! : draftShow;
+    if (!hasTicketedShowContent(baseShow)) {
+      throw new Error('No live show found to archive.');
+    }
+    const previousTitle = baseShow!.title?.trim() || baseShow!.id?.trim() || 'Live Show';
+    const archivedShow = stripUndefined({
+      ...baseShow!,
+      showStatus: 'Archive',
+    }) as unknown as CmsTicketedEvent;
+
+    const batch = writeBatch(firestore);
+    batch.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: 'draft',
+        ticketedEvent: archivedShow,
+        updatedBy: actor.email,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (publishedSnap.exists()) {
+      batch.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: archivedShow,
+          updatedBy: actor.email,
+          updatedAt: serverTimestamp(),
+          publishedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    batch.set(
+      doc(firestore, 'auditLogs', generateClientAuditLogId()),
+      buildClientAuditLogPayload({
+        action: 'show.archive',
+        resourceType: 'sitePages',
+        resourceId: 'published',
+        actor,
+        summary: `Archived live show "${previousTitle}" (historical records preserved)`,
+      })
+    );
+    await batch.commit();
+    return { ticketedEvent: archivedShow, previousTitle };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'sitePages/published');
+  }
+}
+
+export async function deleteTicketedShowClient(params: {
+  actor: ClientAdminActor;
+}): Promise<{ ticketedEvent: CmsTicketedEvent; previousTitle: string }> {
+  const { actor } = params;
+  if (actor.role === 'editor') {
+    throw new Error('Editors are not permitted to delete live show details.');
+  }
+  const firestore = requireDb(OperationType.WRITE, 'sitePages/published');
+  const emptyShow = createEmptyTicketedEvent();
+  try {
+    const draftRef = doc(firestore, 'sitePages', 'draft');
+    const publishedRef = doc(firestore, 'sitePages', 'published');
+    const [draftSnap, publishedSnap] = await Promise.all([
+      getDoc(draftRef),
+      getDoc(publishedRef),
+    ]);
+    const draftPrev = draftSnap.exists() ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists()
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+
+    const pubShow =
+      publishedPrev.ticketedEvent && typeof publishedPrev.ticketedEvent === 'object'
+        ? (publishedPrev.ticketedEvent as { title?: unknown; id?: unknown })
+        : undefined;
+    const draftShow =
+      draftPrev.ticketedEvent && typeof draftPrev.ticketedEvent === 'object'
+        ? (draftPrev.ticketedEvent as { title?: unknown; id?: unknown })
+        : undefined;
+    const candidateShowId =
+      (typeof pubShow?.id === 'string' && pubShow.id.trim()) ||
+      (typeof draftShow?.id === 'string' && draftShow.id.trim()) ||
+      '';
+    if (candidateShowId) {
+      const dependencies = await inspectShowDependentRecordsClient(candidateShowId);
+      if (dependencies.hasDependencies) {
+        const err = new Error(formatDependentRecordsMessage(dependencies)) as Error & {
+          code?: string;
+          dependencies?: ShowDependentRecordsSummary;
+        };
+        err.code = 'SHOW_HAS_DEPENDENT_RECORDS';
+        err.dependencies = dependencies;
+        throw err;
+      }
+    }
+
+    const previousTitle =
+      (typeof pubShow?.title === 'string' && pubShow.title.trim()) ||
+      (typeof draftShow?.title === 'string' && draftShow.title.trim()) ||
+      candidateShowId ||
+      'Live Show';
+
+    const batch = writeBatch(firestore);
+    batch.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: 'draft',
+        ticketedEvent: emptyShow,
+        updatedBy: actor.email,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (publishedSnap.exists()) {
+      batch.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: emptyShow,
+          updatedBy: actor.email,
+          updatedAt: serverTimestamp(),
+          publishedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    batch.set(
+      doc(firestore, 'auditLogs', generateClientAuditLogId()),
+      buildClientAuditLogPayload({
+        action: 'show.delete',
+        resourceType: 'sitePages',
+        resourceId: 'published',
+        actor,
+        summary: `Deleted live show "${previousTitle}"`,
+      })
+    );
+    await batch.commit();
+    return { ticketedEvent: emptyShow, previousTitle };
+  } catch (error) {
+    if (error instanceof Error && (error as { code?: string }).code === 'SHOW_HAS_DEPENDENT_RECORDS') {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, 'sitePages/published');
+  }
+}
+
 export async function saveSiteContentClient(params: {
   patch: Partial<
     Pick<
@@ -1372,6 +1663,8 @@ export async function updatePaymentTransactionClient(params: {
   refundReferenceId?: string;
   refundReason?: string;
   refundNotes?: string;
+  cashfreeProcessingFeeInr?: number;
+  netSettlementInr?: number;
   actor: ClientAdminActor;
 }): Promise<void> {
   const path = `paymentTransactions/${params.id}`;
@@ -1389,6 +1682,8 @@ export async function updatePaymentTransactionClient(params: {
           params.refundReason !== undefined ? params.refundReason.slice(0, 300) : undefined,
         refundNotes:
           params.refundNotes !== undefined ? params.refundNotes.slice(0, 1000) : undefined,
+        cashfreeProcessingFeeInr: params.cashfreeProcessingFeeInr,
+        netSettlementInr: params.netSettlementInr,
         updatedBy: params.actor.email,
         updatedAt: serverTimestamp(),
       })

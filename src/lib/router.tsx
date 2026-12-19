@@ -26,10 +26,24 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const navigate = useCallback((to: string) => {
-    const target = normalizePathname(to);
-    if (target !== normalizePathname(window.location.pathname)) {
-      window.history.pushState({}, '', target);
-      setPathname(target);
+    const queryIdx = to.indexOf('?');
+    const hashIdx = to.indexOf('#');
+    const pathEnd =
+      queryIdx === -1
+        ? hashIdx === -1
+          ? to.length
+          : hashIdx
+        : hashIdx === -1
+          ? queryIdx
+          : Math.min(queryIdx, hashIdx);
+    const rawPath = to.slice(0, pathEnd);
+    const suffix = to.slice(pathEnd);
+    const normalizedPath = normalizePathname(rawPath);
+    const targetUrl = `${normalizedPath}${suffix}`;
+    const currentUrl = `${normalizePathname(window.location.pathname)}${window.location.search}${window.location.hash}`;
+    if (targetUrl !== currentUrl) {
+      window.history.pushState({}, '', targetUrl);
+      setPathname(normalizedPath);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);

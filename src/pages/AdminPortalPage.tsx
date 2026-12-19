@@ -40,6 +40,7 @@ import {
 } from '../lib/adminApi';
 import { getAdminBackendConfigError } from '../lib/apiUrl';
 import { useCms } from '../lib/cmsContext';
+import { resolveAdminCmsState } from '../lib/cmsShowHelpers';
 import { FIREBASE_PROJECT_ID } from '../lib/firebase';
 import { useFirebaseAuth } from '../lib/firebaseAuthContext';
 import type { ClientAdminActor } from '../lib/firestoreClient';
@@ -304,7 +305,13 @@ export function AdminPortalPage() {
       const token = await getIdToken();
       if (!token) throw new Error('Unable to retrieve Firebase ID token.');
       const workspace = await fetchAdminWorkspace(token);
-      setDraftCms(workspace.draftCms ?? createEmptyAuthenticCmsState());
+      setDraftCms(
+        resolveAdminCmsState(
+          workspace.draftCms,
+          workspace.publishedCms,
+          createEmptyAuthenticCmsState()
+        )
+      );
       setPublishedCms(workspace.publishedCms);
       setMediaItems(workspace.mediaItems);
       setDemoSubmissions(workspace.demoSubmissions);
@@ -381,6 +388,27 @@ export function AdminPortalPage() {
       await loadWorkspace();
       setPublishNotice(`Saved show "${meta.showTitle}" for review.`);
     }
+  };
+
+  const handleShowDeleted = async (nextCms: CmsState, deletedTitle: string) => {
+    setDraftCms(nextCms);
+    await Promise.all([loadWorkspace(), refreshCms()]);
+    setPublishNotice(`Deleted live show "${deletedTitle}".`);
+  };
+
+  const handleShowArchived = async (nextCms: CmsState, archivedTitle: string) => {
+    setDraftCms(nextCms);
+    await Promise.all([loadWorkspace(), refreshCms()]);
+    setPublishNotice(`Archived show "${archivedTitle}". Removed from public listings; historical records preserved.`);
+  };
+
+  const handleBulkEventsCleanupApplied = async (result: {
+    summary: { deleted: number; archived: number; skipped: number };
+  }) => {
+    await Promise.all([loadWorkspace(), refreshCms()]);
+    setPublishNotice(
+      `Cleanup complete: ${result.summary.deleted} deleted, ${result.summary.archived} archived/unpublished, ${result.summary.skipped} skipped. Orders, payments, tickets, refunds, check-ins, and audit logs preserved.`
+    );
   };
 
   const handleSiteContentSaved = async (
@@ -919,6 +947,9 @@ export function AdminPortalPage() {
               onDraftSaved={handleDraftSaved}
               onEntitySaved={handleEntitySaved}
               onShowSaved={handleShowSaved}
+              onShowArchived={handleShowArchived}
+              onShowDeleted={handleShowDeleted}
+              onBulkCleanupApplied={handleBulkEventsCleanupApplied}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'demos' ? (
@@ -944,7 +975,9 @@ export function AdminPortalPage() {
             <TicketManagementSection
               getToken={getIdToken}
               actor={actor}
+              cms={draftCms}
               ticketOrders={ticketOrders}
+              onShowSaved={handleShowSaved}
               onRefreshWorkspace={loadWorkspace}
             />
           ) : activeTab === 'payments' ? (

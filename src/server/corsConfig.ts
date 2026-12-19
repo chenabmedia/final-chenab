@@ -4,6 +4,7 @@ export const PRODUCTION_ALLOWED_ORIGINS = [
   'https://chenabmedia.in',
   'https://www.chenabmedia.in',
   'https://admin.chenabmedia.in',
+  'https://tktverif.chenabmedia.in',
   'https://chenab-media-in.web.app',
   'https://chenab-media-in.firebaseapp.com',
 ] as const;
