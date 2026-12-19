@@ -166,7 +166,7 @@ export function TicketPage() {
         kicker="Tickets"
         title={event.title}
         description={event.subtitle}
-        meta={`${event.date} · ${event.venueName}`}
+        meta={[event.showStatus, event.date, event.venueName].filter(Boolean).join(' · ')}
       />
 
       <section className="mx-auto max-w-[1360px] px-6 py-16 lg:px-10 lg:py-24">
@@ -179,6 +179,10 @@ export function TicketPage() {
               aspectClass="aspect-[3/4]"
               priority
             />
+
+            {event.description?.trim() ? (
+              <p className="mt-6 text-sm leading-relaxed text-[#CCCCCC]">{event.description}</p>
+            ) : null}
 
             <dl className="mt-8 divide-y divide-[#222222] border-t border-b border-[#222222] text-sm">
               <div className="py-4">

@@ -14,7 +14,6 @@ import {
   LogOut,
   Menu,
   RefreshCw,
-  Send,
   Shield,
   ShieldCheck,
   Ticket,
@@ -37,7 +36,6 @@ import {
   fetchAdminBackendStatus,
   fetchAdminWorkspace,
   fetchMigrationDryRun,
-  publishLiveCms,
   runNonDestructiveMigration,
 } from '../lib/adminApi';
 import { getAdminBackendConfigError } from '../lib/apiUrl';
@@ -254,8 +252,7 @@ export function AdminPortalPage() {
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
-  // Publish & 2-step dry-run migration actions
-  const [publishing, setPublishing] = useState(false);
+  // Live sync notice & 2-step dry-run migration actions
   const [publishNotice, setPublishNotice] = useState<string | null>(null);
   const [hasUnpublishedChanges, setHasUnpublishedChanges] = useState(false);
   const [dryRunLoading, setDryRunLoading] = useState(false);
@@ -346,65 +343,57 @@ export function AdminPortalPage() {
 
   const handleDraftSaved = (nextCms: CmsState) => {
     setDraftCms(nextCms);
-    setHasUnpublishedChanges(true);
-    setPublishNotice('Saved to Firestore draft. Click Publish Live to update public pages.');
+    setHasUnpublishedChanges(false);
+    setPublishNotice('Saved changes.');
   };
 
-  const handleEntitySaved = (
+  const handleEntitySaved = async (
     nextCms: CmsState,
     meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
   ) => {
     setDraftCms(nextCms);
     if (meta.refreshPublic) {
-      setPublishedCms((prev) => ({
-        ...(prev ?? {
-          ...nextCms,
-          releases: [],
-          artists: [],
-          events: [],
-          publishStatus: 'published',
-        }),
-        releases: nextCms.releases.filter((r) => r.publishStatus === 'published'),
-        artists: nextCms.artists.filter((a) => a.publishStatus === 'published'),
-        events: nextCms.events.filter((e) => e.publishStatus === 'published'),
-      }));
-      void loadWorkspace();
-      void refreshCms();
+      await Promise.all([loadWorkspace(), refreshCms()]);
       setPublishNotice(
         meta.publishStatus === 'published'
-          ? `Published ${meta.entityLabel} live to Firestore.`
-          : `Updated ${meta.entityLabel} (${meta.publishStatus}) and refreshed live catalogue.`
+          ? `Saved ${meta.entityLabel} live.`
+          : `Updated ${meta.entityLabel} (${meta.publishStatus}).`
       );
     } else {
-      setHasUnpublishedChanges(true);
+      await loadWorkspace();
       setPublishNotice(
         meta.publishStatus === 'archived'
-          ? `Archived ${meta.entityLabel} in Firestore.`
-          : `Saved ${meta.entityLabel} to Firestore draft.`
+          ? `Saved changes to archived ${meta.entityLabel}.`
+          : `Saved changes to draft ${meta.entityLabel}.`
       );
     }
   };
 
-  const handlePublishLive = async () => {
-    if (!actor || (actor.role !== 'super_admin' && actor.role !== 'admin')) return;
-    setPublishing(true);
-    setPublishNotice(null);
-    setWorkspaceError(null);
-    try {
-      const token = await getIdToken();
-      if (!token) throw new Error('Administrator session expired. Please sign in again.');
-      await publishLiveCms(token, actor, draftCms);
-      setHasUnpublishedChanges(false);
+  const handleShowSaved = async (
+    nextCms: CmsState,
+    meta: { showTitle: string; publishStatus: 'draft' | 'published' }
+  ) => {
+    setDraftCms(nextCms);
+    if (meta.publishStatus === 'published') {
+      await Promise.all([loadWorkspace(), refreshCms()]);
+      setPublishNotice(`Saved show "${meta.showTitle}" live.`);
+    } else {
       await loadWorkspace();
-      void refreshCms();
-      setPublishNotice(
-        'Published live to Firestore. Public pages now reflect the latest changes without rebuilding.'
-      );
-    } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : 'Publish failed.');
-    } finally {
-      setPublishing(false);
+      setPublishNotice(`Saved show "${meta.showTitle}" for review.`);
     }
+  };
+
+  const handleSiteContentSaved = async (
+    nextCms: CmsState,
+    meta: { publishStatus: 'draft' | 'published'; message: string }
+  ) => {
+    setDraftCms(nextCms);
+    if (meta.publishStatus === 'published') {
+      await Promise.all([loadWorkspace(), refreshCms()]);
+    } else {
+      await loadWorkspace();
+    }
+    setPublishNotice(meta.message);
   };
 
   const handleRunMigrationDryRun = async () => {
@@ -806,23 +795,21 @@ export function AdminPortalPage() {
       {/* Main Workspace */}
       <main className="flex-1 min-w-0 px-6 py-8 sm:px-10 lg:py-10">
         <div className="mx-auto max-w-6xl space-y-8">
-          {/* Top Publishing & Firestore Status Bar */}
-          <div className="flex flex-col gap-4 border border-[#242424] bg-[#0D0D0D] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          {/* Top Firestore Status Bar */}
+          <div className="flex flex-col gap-4 rounded-xl border border-[#222222] bg-[#0D0D0D] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
-              <p className="font-mono text-[10px] tracking-[0.16em] text-[#888888] uppercase">
-                Firestore Project: {backendStatus?.projectId ?? FIREBASE_PROJECT_ID}
-                {workspaceVia ? ` · Sync: ${workspaceVia}` : ''}
+              <p className="font-mono text-[10px] tracking-[0.16em] text-[#777777] uppercase">
+                {backendStatus?.projectId ?? FIREBASE_PROJECT_ID}
+                {workspaceVia ? ` · ${workspaceVia === 'admin-sdk' ? 'Live API' : 'Client Sync'}` : ''}
               </p>
               <p className="mt-1 text-xs text-[#CCCCCC]">
                 {firestoreIsEmpty
-                  ? 'Firestore is ready for initial non-destructive migration from your existing CMS records.'
-                  : hasUnpublishedChanges
-                    ? 'Draft contains unpublished edits. Public site continues showing the last published version.'
-                    : publishedCms?.publishedAt
-                      ? `Live site synced with Firestore (last published ${new Date(
-                          publishedCms.publishedAt
-                        ).toLocaleString('en-IN')}).`
-                      : 'Connected to Cloud Firestore.'}
+                  ? 'Ready for initial catalog setup or migration.'
+                  : publishedCms?.publishedAt
+                    ? `Synced with live website (updated ${new Date(
+                        publishedCms.publishedAt
+                      ).toLocaleString('en-IN')}).`
+                    : 'Connected to Cloud Firestore.'}
               </p>
             </div>
 
@@ -834,7 +821,7 @@ export function AdminPortalPage() {
                     setActiveTab('security');
                     setSecuritySubTab('system');
                   }}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#F5F5F5] px-4 py-2 text-[11px] font-semibold tracking-[0.12em] text-[#F5F5F5] uppercase hover:bg-[#F5F5F5] hover:text-[#0A0A0A]"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#F5F5F5] px-4 py-2 text-[11px] font-semibold tracking-[0.12em] text-[#F5F5F5] uppercase hover:bg-[#F5F5F5] hover:text-[#0A0A0A]"
                 >
                   <Database className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Review Migration</span>
@@ -845,25 +832,10 @@ export function AdminPortalPage() {
                 type="button"
                 disabled={loadingWorkspace}
                 onClick={() => void loadWorkspace()}
-                className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#2E2E2E] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#CCCCCC] uppercase hover:border-[#F5F5F5] hover:text-[#F5F5F5] disabled:opacity-50"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#2C2C2C] px-3.5 py-2 text-[11px] font-medium tracking-[0.12em] text-[#CCCCCC] uppercase transition-colors hover:border-[#F5F5F5] hover:text-[#F5F5F5] disabled:opacity-50"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Refresh</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={!canPublish || publishing}
-                title={
-                  canPublish
-                    ? 'Publish draft changes to public Firestore snapshot'
-                    : 'Admin or Super Admin role required to publish live'
-                }
-                onClick={() => void handlePublishLive()}
-                className="inline-flex min-h-[38px] items-center gap-1.5 bg-[#F5F5F5] px-4 py-2 text-[11px] font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{publishing ? 'Publishing...' : 'Publish Live'}</span>
               </button>
             </div>
           </div>
@@ -871,7 +843,7 @@ export function AdminPortalPage() {
           {publishNotice ? (
             <p
               role="status"
-              className="flex items-center gap-2 border border-[#2E2E2E] bg-[#111111] px-4 py-3 text-xs text-[#F5F5F5]"
+              className="flex items-center gap-2 rounded-lg border border-[#2C2C2C] bg-[#121212] px-4 py-3 text-xs text-[#F5F5F5]"
             >
               <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{publishNotice}</span>
@@ -881,7 +853,7 @@ export function AdminPortalPage() {
           {workspaceError ? (
             <p
               role="alert"
-              className="border border-[#3A3A3A] bg-[#141414] px-4 py-3 text-xs text-[#F5F5F5]"
+              className="rounded-lg border border-[#444444] bg-[#161616] px-4 py-3 text-xs text-[#F5F5F5]"
             >
               {workspaceError}
             </p>
@@ -915,6 +887,7 @@ export function AdminPortalPage() {
               cms={draftCms}
               mediaItems={mediaItems}
               onDraftSaved={handleDraftSaved}
+              onSiteContentSaved={handleSiteContentSaved}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'releases' ? (
@@ -945,6 +918,7 @@ export function AdminPortalPage() {
               mediaItems={mediaItems}
               onDraftSaved={handleDraftSaved}
               onEntitySaved={handleEntitySaved}
+              onShowSaved={handleShowSaved}
               onLibraryChanged={handleLibraryChanged}
             />
           ) : activeTab === 'demos' ? (

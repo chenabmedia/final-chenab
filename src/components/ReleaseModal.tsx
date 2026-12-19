@@ -70,6 +70,13 @@ export function ReleaseModal({ release, onClose }: ReleaseModalProps) {
             <div>
               <p className="text-xs font-mono text-[#999999]">
                 Artist: <span className="text-[#F5F5F5]">{release.artistName}</span>
+                {release.featuredArtists && release.featuredArtists.length > 0 ? (
+                  <>
+                    {' '}
+                    · Feat.{' '}
+                    <span className="text-[#F5F5F5]">{release.featuredArtists.join(', ')}</span>
+                  </>
+                ) : null}
               </p>
               {release.notes ? (
                 <p className="mt-4 text-sm leading-relaxed text-[#CCCCCC]">{release.notes}</p>

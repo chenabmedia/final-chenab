@@ -8,6 +8,7 @@ import type {
   CmsEvent,
   CmsRelease,
   CmsState,
+  CmsTicketedEvent,
   DemoReviewStatus,
   DemoSubmissionEntry,
   MediaCategory,
@@ -30,6 +31,8 @@ import {
   saveCmsClient,
   saveCmsEntityClient,
   saveMediaItemsClient,
+  saveSiteContentClient,
+  saveTicketedShowClient,
   updateDemoSubmissionClient,
   updateMediaItemClient,
   updatePaymentTransactionClient,
@@ -421,6 +424,16 @@ export async function publishLiveCms(
   }
 }
 
+export function stripEntityAuditFields<T extends CmsRelease | CmsArtist | CmsEvent>(
+  entity: T
+): T {
+  const clone = { ...entity } as Record<string, unknown>;
+  delete clone.createdAt;
+  delete clone.updatedAt;
+  delete clone.updatedBy;
+  return clone as T;
+}
+
 export async function saveCmsEntityRecord(
   token: string,
   actor: ClientAdminActor,
@@ -430,11 +443,12 @@ export async function saveCmsEntityRecord(
     sortOrder?: number;
     mode: 'draft' | 'publish';
   }
-): Promise<{ publishStatus: PublishStatus }> {
+): Promise<{ publishStatus: PublishStatus; entity?: CmsRelease | CmsArtist | CmsEvent }> {
+  const sanitizedEntity = stripEntityAuditFields(params.entity);
   try {
     const response = await fetchWithTransientRetry(
       resolveApiUrl(
-        `/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(params.entity.id)}`
+        `/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(sanitizedEntity.id)}`
       ),
       {
         method: 'PUT',
@@ -443,18 +457,110 @@ export async function saveCmsEntityRecord(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          entity: params.entity,
+          entity: sanitizedEntity,
           sortOrder: params.sortOrder,
           mode: params.mode,
         }),
       },
       { retryOnTransient: false }
     );
-    const payload = await parseResponse<{ ok: boolean; publishStatus: PublishStatus }>(response);
+    const payload = await parseResponse<{
+      ok: boolean;
+      publishStatus: PublishStatus;
+      entity?: CmsRelease | CmsArtist | CmsEvent;
+    }>(response);
+    return { publishStatus: payload.publishStatus, entity: payload.entity };
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return saveCmsEntityClient({ ...params, entity: sanitizedEntity, actor });
+    }
+    throw error;
+  }
+}
+
+export async function saveTicketedShowRecord(
+  token: string,
+  actor: ClientAdminActor,
+  params: {
+    ticketedEvent: CmsTicketedEvent;
+    mode: 'draft' | 'publish';
+  }
+): Promise<{ publishStatus: 'draft' | 'published'; ticketedEvent: CmsTicketedEvent }> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/show'),
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ticketedEvent: params.ticketedEvent,
+          mode: params.mode,
+        }),
+      },
+      { retryOnTransient: false }
+    );
+    const payload = await parseResponse<{
+      ok: boolean;
+      publishStatus: 'draft' | 'published';
+      ticketedEvent: CmsTicketedEvent;
+    }>(response);
+    return {
+      publishStatus: payload.publishStatus,
+      ticketedEvent: payload.ticketedEvent,
+    };
+  } catch (error) {
+    if (error instanceof BackendIamRequiredError) {
+      return saveTicketedShowClient({ ...params, actor });
+    }
+    throw error;
+  }
+}
+
+export async function saveSiteContentRecord(
+  token: string,
+  actor: ClientAdminActor,
+  params: {
+    patch: Partial<
+      Pick<
+        CmsState,
+        | 'homepageHero'
+        | 'aboutVisual'
+        | 'promotionalGraphics'
+        | 'homepageContent'
+        | 'aboutContent'
+        | 'siteSettings'
+      >
+    >;
+    mode: 'draft' | 'publish';
+  }
+): Promise<{ publishStatus: 'draft' | 'published' }> {
+  try {
+    const response = await fetchWithTransientRetry(
+      resolveApiUrl('/api/admin/cms/site-content'),
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders(token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          patch: params.patch,
+          mode: params.mode,
+        }),
+      },
+      { retryOnTransient: false }
+    );
+    const payload = await parseResponse<{
+      ok: boolean;
+      publishStatus: 'draft' | 'published';
+    }>(response);
     return { publishStatus: payload.publishStatus };
   } catch (error) {
     if (error instanceof BackendIamRequiredError) {
-      return saveCmsEntityClient({ ...params, actor });
+      return saveSiteContentClient({ ...params, actor });
     }
     throw error;
   }

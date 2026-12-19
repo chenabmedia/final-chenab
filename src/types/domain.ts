@@ -12,6 +12,8 @@ export interface ReleaseItem {
   title: string;
   artistName: string;
   artistSlug: string;
+  featuredArtists?: string[];
+  featuredArtistSlugs?: string[];
   releaseType: ReleaseType;
   releaseDate: string;
   streamingUrl: string;
@@ -72,6 +74,9 @@ export interface TicketedEvent {
   id: string;
   title: string;
   subtitle: string;
+  associatedEventId?: string;
+  description?: string;
+  showStatus?: EventStatus;
   date: string;
   doorsOpen: string;
   venueName: string;

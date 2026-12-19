@@ -12,6 +12,7 @@ import type {
   CmsEvent,
   CmsRelease,
   CmsState,
+  CmsTicketedEvent,
   DemoReviewStatus,
   DemoSubmissionEntry,
   MediaItem,
@@ -25,6 +26,7 @@ import type {
   TicketOrderRecord,
   TicketOrderStatus,
 } from '../types/media';
+import type { SiteContentPatch } from './payloadValidation';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   isPrimaryOwnerEmail,
@@ -601,6 +603,8 @@ export async function readPublishedCmsFromAdminSdk(options?: {
       return {
         ...(data as unknown as CmsRelease),
         id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
       };
     })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
@@ -611,6 +615,8 @@ export async function readPublishedCmsFromAdminSdk(options?: {
       return {
         ...(data as unknown as CmsArtist),
         id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
       };
     })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
@@ -621,6 +627,8 @@ export async function readPublishedCmsFromAdminSdk(options?: {
       return {
         ...(data as unknown as CmsEvent),
         id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
       };
     })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
@@ -709,15 +717,39 @@ export async function readAdminWorkspaceFromAdminSdk(
   ]);
 
   const allReleases = releasesSnap.docs
-    .map((d) => ({ ...(d.data() as unknown as CmsRelease), id: d.id }))
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsRelease),
+        id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+      };
+    })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
   const allArtists = artistsSnap.docs
-    .map((d) => ({ ...(d.data() as unknown as CmsArtist), id: d.id }))
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsArtist),
+        id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+      };
+    })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
   const allEvents = eventsSnap.docs
-    .map((d) => ({ ...(d.data() as unknown as CmsEvent), id: d.id }))
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        ...(data as unknown as CmsEvent),
+        id: d.id,
+        ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+        ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+      };
+    })
     .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
   const mapSiteDoc = (
@@ -1307,6 +1339,7 @@ export async function saveCmsViaAdminSdk(params: {
     batch.set(
       ref,
       stripUndefined({
+        ...(prev ?? {}),
         ...release,
         publishStatus: resolveEntityPublishStatus({
           mode,
@@ -1329,6 +1362,7 @@ export async function saveCmsViaAdminSdk(params: {
     batch.set(
       ref,
       stripUndefined({
+        ...(prev ?? {}),
         ...artist,
         publishStatus: resolveEntityPublishStatus({
           mode,
@@ -1351,6 +1385,7 @@ export async function saveCmsViaAdminSdk(params: {
     batch.set(
       ref,
       stripUndefined({
+        ...(prev ?? {}),
         ...ev,
         publishStatus: resolveEntityPublishStatus({
           mode,
@@ -1393,13 +1428,17 @@ export async function saveCmsEntityAdminSdk<
   mode: 'draft' | 'publish';
   actor: VerifiedAdminActor;
   dbClient?: Pick<Firestore, 'collection' | 'runTransaction'>;
-}): Promise<{ publishStatus: PublishStatus }> {
+}): Promise<{
+  publishStatus: PublishStatus;
+  entity: T extends 'releases' ? CmsRelease : T extends 'artists' ? CmsArtist : CmsEvent;
+}> {
   if (params.mode === 'publish' && params.actor.role === 'editor') {
     throw new MediaForbiddenError('Editors are not permitted to publish live CMS content.');
   }
 
   const dbClient = params.dbClient ?? adminDb;
   let nextPublishStatus: PublishStatus = 'draft';
+  let savedEntity: Record<string, unknown> = {};
 
   await dbClient.runTransaction(async (tx) => {
     const ref = dbClient.collection(params.entityType).doc(params.entity.id);
@@ -1422,17 +1461,27 @@ export async function saveCmsEntityAdminSdk<
             ? prev.sortOrder
             : 0;
 
-    tx.set(
-      ref,
-      stripUndefined({
-        ...params.entity,
-        publishStatus: nextPublishStatus,
-        sortOrder: resolvedSortOrder,
-        updatedBy: params.actor.email,
-        createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      })
-    );
+    const mergedBase = stripUndefined({
+      ...(prev ?? {}),
+      ...params.entity,
+      id: params.entity.id,
+      publishStatus: nextPublishStatus,
+      sortOrder: resolvedSortOrder,
+      updatedBy: params.actor.email,
+    });
+
+    tx.set(ref, {
+      ...mergedBase,
+      createdAt: prev?.createdAt ?? FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    const nowIso = new Date().toISOString();
+    savedEntity = stripUndefined({
+      ...mergedBase,
+      createdAt: prev?.createdAt !== undefined ? serializeTimestamp(prev.createdAt) : nowIso,
+      updatedAt: nowIso,
+    });
 
     const singular = params.entityType.slice(0, -1) as 'release' | 'artist' | 'event';
     const actionVerb =
@@ -1459,7 +1508,172 @@ export async function saveCmsEntityAdminSdk<
     );
   });
 
-  return { publishStatus: nextPublishStatus };
+  return {
+    publishStatus: nextPublishStatus,
+    entity: savedEntity as unknown as T extends 'releases'
+      ? CmsRelease
+      : T extends 'artists'
+        ? CmsArtist
+        : CmsEvent,
+  };
+}
+
+export async function saveTicketedShowAdminSdk(params: {
+  ticketedEvent: CmsTicketedEvent;
+  mode: 'draft' | 'publish';
+  actor: VerifiedAdminActor;
+  dbClient?: Pick<Firestore, 'collection' | 'runTransaction'>;
+}): Promise<{ publishStatus: 'draft' | 'published'; ticketedEvent: CmsTicketedEvent }> {
+  if (params.mode === 'publish' && params.actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to publish live show details.');
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  let mergedShow: CmsTicketedEvent = params.ticketedEvent;
+
+  await dbClient.runTransaction(async (tx) => {
+    const draftRef = dbClient.collection('sitePages').doc('draft');
+    const publishedRef = dbClient.collection('sitePages').doc('published');
+    const [draftSnap, publishedSnap] = await Promise.all([tx.get(draftRef), tx.get(publishedRef)]);
+
+    const draftPrev = draftSnap.exists ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+    const prevShow =
+      params.mode === 'publish' &&
+      publishedPrev.ticketedEvent &&
+      typeof publishedPrev.ticketedEvent === 'object'
+        ? (publishedPrev.ticketedEvent as Record<string, unknown>)
+        : draftPrev.ticketedEvent && typeof draftPrev.ticketedEvent === 'object'
+          ? (draftPrev.ticketedEvent as Record<string, unknown>)
+          : {};
+
+    mergedShow = stripUndefined({
+      ...prevShow,
+      ...params.ticketedEvent,
+    }) as unknown as CmsTicketedEvent;
+
+    tx.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: draftPrev.publishStatus === 'published' ? 'published' : 'draft',
+        ticketedEvent: mergedShow,
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (params.mode === 'publish') {
+      tx.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: mergedShow,
+          updatedBy: params.actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+          publishedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    const label = mergedShow.title || mergedShow.id || 'Ticketed Show';
+    tx.create(
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: params.mode === 'publish' ? 'show.publish' : 'show.save_draft',
+        resourceType: 'sitePages',
+        resourceId: params.mode === 'publish' ? 'published' : 'draft',
+        actor: params.actor,
+        summary:
+          params.mode === 'publish'
+            ? `Published show "${label}"`
+            : `Saved show draft "${label}"`,
+      })
+    );
+  });
+
+  return {
+    publishStatus: params.mode === 'publish' ? 'published' : 'draft',
+    ticketedEvent: mergedShow,
+  };
+}
+
+export async function saveSiteContentAdminSdk(params: {
+  patch: SiteContentPatch;
+  mode: 'draft' | 'publish';
+  actor: VerifiedAdminActor;
+  dbClient?: Pick<Firestore, 'collection' | 'runTransaction'>;
+}): Promise<{ publishStatus: 'draft' | 'published'; patch: SiteContentPatch }> {
+  if (params.mode === 'publish' && params.actor.role === 'editor') {
+    throw new MediaForbiddenError('Editors are not permitted to publish live website content.');
+  }
+
+  const dbClient = params.dbClient ?? adminDb;
+  const cleanedPatch = stripUndefined({ ...params.patch }) as Record<string, unknown>;
+  const updatedKeys = Object.keys(cleanedPatch);
+
+  await dbClient.runTransaction(async (tx) => {
+    const draftRef = dbClient.collection('sitePages').doc('draft');
+    const publishedRef = dbClient.collection('sitePages').doc('published');
+    const [draftSnap, publishedSnap] = await Promise.all([tx.get(draftRef), tx.get(publishedRef)]);
+
+    const draftPrev = draftSnap.exists ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+
+    tx.set(
+      draftRef,
+      {
+        ...draftPrev,
+        ...cleanedPatch,
+        publishStatus: draftPrev.publishStatus === 'published' ? 'published' : 'draft',
+        updatedBy: params.actor.email,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (params.mode === 'publish') {
+      tx.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          ...cleanedPatch,
+          publishStatus: 'published',
+          updatedBy: params.actor.email,
+          updatedAt: FieldValue.serverTimestamp(),
+          publishedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    const fieldsLabel = updatedKeys.length > 0 ? updatedKeys.join(', ') : 'none';
+    tx.create(
+      dbClient.collection('auditLogs').doc(generateAuditLogId()),
+      buildAuditLogData({
+        action: params.mode === 'publish' ? 'site_content.publish' : 'site_content.save_draft',
+        resourceType: 'sitePages',
+        resourceId: params.mode === 'publish' ? 'published' : 'draft',
+        actor: params.actor,
+        summary:
+          params.mode === 'publish'
+            ? `Updated live website content (${fieldsLabel})`
+            : `Saved website content draft (${fieldsLabel})`,
+      })
+    );
+  });
+
+  return {
+    publishStatus: params.mode === 'publish' ? 'published' : 'draft',
+    patch: cleanedPatch as SiteContentPatch,
+  };
 }
 
 export async function deleteCmsEntityAdminSdk(params: {

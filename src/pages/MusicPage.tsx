@@ -118,7 +118,12 @@ export function MusicPage() {
                     </button>
                   </h2>
 
-                  <p className="mt-1 text-sm text-[#999999]">{release.artistName}</p>
+                  <p className="mt-1 text-sm text-[#999999]">
+                    {release.artistName}
+                    {release.featuredArtists && release.featuredArtists.length > 0
+                      ? ` feat. ${release.featuredArtists.join(', ')}`
+                      : ''}
+                  </p>
 
                   <div className="mt-4 flex items-center justify-between border-t border-[#1C1C1C] pt-3 text-xs">
                     <button
@@ -168,7 +173,12 @@ export function MusicPage() {
                           {release.catalogNumber}
                         </td>
                         <td className="py-4 pr-4 font-medium text-[#F5F5F5]">{release.title}</td>
-                        <td className="py-4 pr-4 text-[#999999]">{release.artistName}</td>
+                        <td className="py-4 pr-4 text-[#999999]">
+                          {release.artistName}
+                          {release.featuredArtists && release.featuredArtists.length > 0
+                            ? ` feat. ${release.featuredArtists.join(', ')}`
+                            : ''}
+                        </td>
                         <td className="py-4 pr-4 text-[#CCCCCC]">{release.releaseType}</td>
                         <td className="py-4 pr-4 font-mono text-xs tabular-nums text-[#999999]">
                           {release.releaseDate}

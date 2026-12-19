@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { SITE_CONFIG } from '../../data/siteConfig';
-import { saveDraftCms } from '../../lib/adminApi';
+import { saveSiteContentRecord } from '../../lib/adminApi';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type {
   CmsAboutContent,
@@ -22,6 +22,10 @@ interface CmsEditorsSectionProps {
   cms: CmsState;
   mediaItems: MediaItem[];
   onDraftSaved: (nextCms: CmsState) => void;
+  onSiteContentSaved?: (
+    nextCms: CmsState,
+    meta: { publishStatus: 'draft' | 'published'; message: string }
+  ) => Promise<void> | void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
@@ -54,8 +58,10 @@ export function CmsEditorsSection({
   cms,
   mediaItems,
   onDraftSaved,
+  onSiteContentSaved,
   onLibraryChanged,
 }: CmsEditorsSectionProps) {
+  const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
   const [subTab, setSubTab] = useState<WebsiteCmsTab>('homepage');
   const [savingDraft, setSavingDraft] = useState(false);
   const [sectionError, setSectionError] = useState<string | null>(null);
@@ -140,23 +146,52 @@ export function CmsEditorsSection({
     });
   }, [cms]);
 
-  const persistDraft = async (next: CmsState, message?: string) => {
+  const persistSiteContent = async (
+    patch: Partial<
+      Pick<
+        CmsState,
+        | 'homepageHero'
+        | 'aboutVisual'
+        | 'promotionalGraphics'
+        | 'homepageContent'
+        | 'aboutContent'
+        | 'siteSettings'
+      >
+    >,
+    message?: string
+  ) => {
     setSavingDraft(true);
     setSectionError(null);
     setSectionNotice(null);
     try {
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
+      const targetMode: 'draft' | 'publish' = canManageLifecycle ? 'publish' : 'draft';
+      const result = await saveSiteContentRecord(token, actor, {
+        patch,
+        mode: targetMode,
+      });
       const stamped: CmsState = {
-        ...next,
+        ...cms,
+        ...patch,
         updatedBy: actor.email,
         updatedAt: new Date().toISOString(),
       };
-      await saveDraftCms(token, actor, stamped);
-      onDraftSaved(stamped);
+      if (onSiteContentSaved) {
+        await onSiteContentSaved(stamped, {
+          publishStatus: result.publishStatus,
+          message:
+            message ??
+            (result.publishStatus === 'published'
+              ? 'Saved website content changes live.'
+              : 'Saved website content updates for review.'),
+        });
+      } else {
+        onDraftSaved(stamped);
+      }
       if (message) setSectionNotice(message);
     } catch (error) {
-      setSectionError(error instanceof Error ? error.message : 'Failed to save draft.');
+      setSectionError(error instanceof Error ? error.message : 'Failed to save changes.');
       throw error;
     } finally {
       setSavingDraft(false);
@@ -165,9 +200,8 @@ export function CmsEditorsSection({
 
   const handleSaveHomepageForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    await persistDraft(
+    await persistSiteContent(
       {
-        ...cms,
         homepageHero: {
           ...cms.homepageHero,
           alt: heroAlt.trim(),
@@ -185,7 +219,9 @@ export function CmsEditorsSection({
           demoBody: homepageContent.demoBody?.trim() || '',
         },
       },
-      'Saved Homepage copy & hero metadata to Firestore draft.'
+      canManageLifecycle
+        ? 'Saved Homepage changes live.'
+        : 'Saved Homepage updates for review.'
     );
   };
 
@@ -199,9 +235,8 @@ export function CmsEditorsSection({
       }))
       .filter((p) => p.title && p.body);
 
-    await persistDraft(
+    await persistSiteContent(
       {
-        ...cms,
         aboutVisual: {
           ...cms.aboutVisual,
           alt: aboutAlt.trim(),
@@ -215,15 +250,16 @@ export function CmsEditorsSection({
           pillars: cleanedPillars,
         },
       },
-      'Saved About Page copy & visual metadata to Firestore draft.'
+      canManageLifecycle
+        ? 'Saved About page changes live.'
+        : 'Saved About page updates for review.'
     );
   };
 
   const handleSaveSiteSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    await persistDraft(
+    await persistSiteContent(
       {
-        ...cms,
         siteSettings: {
           brandName: siteSettings.brandName?.trim() || '',
           tagline: siteSettings.tagline?.trim() || '',
@@ -234,7 +270,9 @@ export function CmsEditorsSection({
           spotifyUrl: siteSettings.spotifyUrl?.trim() || '',
         },
       },
-      'Saved General Site Settings to Firestore draft.'
+      canManageLifecycle
+        ? 'Saved Site Settings live.'
+        : 'Saved Site Settings updates for review.'
     );
   };
 
@@ -252,9 +290,8 @@ export function CmsEditorsSection({
       imageUrl: '',
       linkPath: newPromoLink.trim() || '/events',
     };
-    await persistDraft(
+    await persistSiteContent(
       {
-        ...cms,
         promotionalGraphics: [...cms.promotionalGraphics, newPromo],
       },
       `Added promotional graphic slot "${newPromo.title}".`
@@ -265,25 +302,23 @@ export function CmsEditorsSection({
   };
 
   const handleRemovePromoSlot = async (promoId: string) => {
-    await persistDraft(
+    await persistSiteContent(
       {
-        ...cms,
         promotionalGraphics: cms.promotionalGraphics.filter((p) => p.id !== promoId),
       },
-      'Removed promotional graphic slot from draft.'
+      'Removed promotional graphic slot.'
     );
   };
 
   return (
     <div className="space-y-8">
-      <div className="border-b border-[#222222] pb-6">
-        <p className="font-mono text-[11px] tracking-[0.18em] text-[#888888] uppercase">
-          Website CMS · Draft &amp; Live Publishing
-        </p>
-        <h1 className="mt-2 font-display text-3xl font-medium text-[#F5F5F5]">Website CMS</h1>
-        <p className="mt-2 text-sm text-[#999999]">
-          Manage copy, imagery, promotional blocks, About page messaging, and site-wide contact
-          channels. Changes save to your private Firestore draft until you click Publish Live.
+      <div className="border-b border-[#1E1E1E] pb-6">
+        <h1 className="font-display text-3xl font-medium tracking-tight text-[#F5F5F5]">
+          Website Content
+        </h1>
+        <p className="mt-1.5 text-sm text-[#888888]">
+          Update homepage copy, imagery, About page messaging, and site contact settings. Changes
+          save directly without modifying catalog visibility.
         </p>
       </div>
 
@@ -349,29 +384,27 @@ export function CmsEditorsSection({
             actor={actor}
             onLibraryChanged={onLibraryChanged}
             onAssign={async (media) => {
-              await persistDraft(
+              await persistSiteContent(
                 {
-                  ...cms,
                   homepageHero: {
                     ...cms.homepageHero,
                     mediaId: media.id,
                     imageUrl: media.url,
                   },
                 },
-                'Assigned Homepage Hero image to draft.'
+                'Updated Homepage Hero image.'
               );
             }}
             onRemove={async () => {
-              await persistDraft(
+              await persistSiteContent(
                 {
-                  ...cms,
                   homepageHero: {
                     ...cms.homepageHero,
                     mediaId: '',
                     imageUrl: '',
                   },
                 },
-                'Removed Homepage Hero image from draft.'
+                'Removed Homepage Hero image.'
               );
             }}
           />
@@ -615,9 +648,9 @@ export function CmsEditorsSection({
               <button
                 type="submit"
                 disabled={savingDraft}
-                className="min-h-[42px] bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
+                className="min-h-[42px] rounded-lg bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
               >
-                {savingDraft ? 'Saving Draft...' : 'Save Homepage Draft'}
+                {savingDraft ? 'Saving Changes...' : 'Save Changes'}
               </button>
             </div>
           </form>
@@ -641,29 +674,27 @@ export function CmsEditorsSection({
             actor={actor}
             onLibraryChanged={onLibraryChanged}
             onAssign={async (media) => {
-              await persistDraft(
+              await persistSiteContent(
                 {
-                  ...cms,
                   aboutVisual: {
                     ...cms.aboutVisual,
                     mediaId: media.id,
                     imageUrl: media.url,
                   },
                 },
-                'Assigned About page photograph to draft.'
+                'Updated About page photograph.'
               );
             }}
             onRemove={async () => {
-              await persistDraft(
+              await persistSiteContent(
                 {
-                  ...cms,
                   aboutVisual: {
                     ...cms.aboutVisual,
                     mediaId: '',
                     imageUrl: '',
                   },
                 },
-                'Removed About page photograph from draft.'
+                'Removed About page photograph.'
               );
             }}
           />
@@ -900,9 +931,9 @@ export function CmsEditorsSection({
               <button
                 type="submit"
                 disabled={savingDraft}
-                className="min-h-[42px] bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
+                className="min-h-[42px] rounded-lg bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
               >
-                {savingDraft ? 'Saving Draft...' : 'Save About Draft'}
+                {savingDraft ? 'Saving Changes...' : 'Save Changes'}
               </button>
             </div>
           </form>
@@ -1016,27 +1047,25 @@ export function CmsEditorsSection({
                     actor={actor}
                     onLibraryChanged={onLibraryChanged}
                     onAssign={async (media) => {
-                      await persistDraft(
+                      await persistSiteContent(
                         {
-                          ...cms,
                           promotionalGraphics: cms.promotionalGraphics.map((entry) =>
                             entry.id === promo.id
                               ? { ...entry, mediaId: media.id, imageUrl: media.url }
                               : entry
                           ),
                         },
-                        `Assigned image to promo "${promo.title}".`
+                        `Updated image for "${promo.title}".`
                       );
                     }}
                     onRemove={async () => {
-                      await persistDraft(
+                      await persistSiteContent(
                         {
-                          ...cms,
                           promotionalGraphics: cms.promotionalGraphics.map((entry) =>
                             entry.id === promo.id ? { ...entry, mediaId: '', imageUrl: '' } : entry
                           ),
                         },
-                        `Cleared image from promo "${promo.title}".`
+                        `Cleared image for "${promo.title}".`
                       );
                     }}
                   />
@@ -1206,9 +1235,9 @@ export function CmsEditorsSection({
             <button
               type="submit"
               disabled={savingDraft}
-              className="min-h-[42px] bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
+              className="min-h-[42px] rounded-lg bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
             >
-              {savingDraft ? 'Saving Draft...' : 'Save Settings Draft'}
+              {savingDraft ? 'Saving Changes...' : 'Save Changes'}
             </button>
           </div>
         </form>

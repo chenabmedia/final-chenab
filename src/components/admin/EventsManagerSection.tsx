@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
-import { deleteCmsEntityRecord, saveCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
-import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
+import {
+  deleteCmsEntityRecord,
+  saveCmsEntityRecord,
+  saveTicketedShowRecord,
+} from '../../lib/adminApi';
+import {
+  getEntityPublishActionConfig,
+  slugifyEntityLabel,
+  upsertEntityInCmsState,
+} from '../../lib/cmsPublishing';
 import type { ClientAdminActor } from '../../lib/firestoreClient';
 import type { EventStatus, TicketCategory } from '../../types/domain';
 import type { CmsEvent, CmsState, CmsTicketedEvent, MediaItem, PublishStatus } from '../../types/media';
@@ -16,12 +24,22 @@ interface EventsManagerSectionProps {
   onEntitySaved?: (
     nextCms: CmsState,
     meta: { entityLabel: string; publishStatus: PublishStatus; refreshPublic: boolean }
-  ) => void;
+  ) => Promise<void> | void;
+  onShowSaved?: (
+    nextCms: CmsState,
+    meta: { showTitle: string; publishStatus: 'draft' | 'published' }
+  ) => Promise<void> | void;
   onLibraryChanged: (nextItems: MediaItem[], refreshAll?: boolean) => void;
 }
 
 const EVENT_STATUSES: EventStatus[] = ['Announced', 'Tickets Pending', 'Tickets Live', 'Archive'];
 const PUBLISH_STATUSES: PublishStatus[] = ['draft', 'published', 'archived'];
+
+const STATUS_BADGE_CLASSES: Record<PublishStatus, string> = {
+  published: 'border-[#3D3D3D] bg-[#F5F5F5] text-[#0A0A0A]',
+  draft: 'border-[#2E2E2E] bg-[#161616] text-[#CCCCCC]',
+  archived: 'border-[#262626] bg-[#0F0F0F] text-[#777777]',
+};
 
 function createEmptyEvent(): CmsEvent {
   return {
@@ -53,6 +71,17 @@ function createEmptyTicketCategory(): TicketCategory {
   };
 }
 
+function cloneTicketedEvent(source: CmsTicketedEvent): CmsTicketedEvent {
+  return {
+    ...source,
+    associatedEventId: source.associatedEventId ?? '',
+    description: source.description ?? '',
+    showStatus: source.showStatus ?? 'Announced',
+    bookingNotes: [...(source.bookingNotes ?? [])],
+    categories: (source.categories ?? []).map((c) => ({ ...c })),
+  };
+}
+
 export function EventsManagerSection({
   getToken,
   actor,
@@ -60,15 +89,27 @@ export function EventsManagerSection({
   mediaItems,
   onDraftSaved,
   onEntitySaved,
+  onShowSaved,
   onLibraryChanged,
 }: EventsManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
-  const [subTab, setSubTab] = useState<'events' | 'ticketing'>('events');
+  const [subTab, setSubTab] = useState<'events' | 'shows'>('events');
   const [statusFilter, setStatusFilter] = useState<'all' | PublishStatus>('all');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(cms.events[0]?.id ?? null);
-  const [eventForm, setEventForm] = useState<CmsEvent | null>(cms.events[0] ?? null);
+  const [eventForm, setEventForm] = useState<CmsEvent | null>(
+    cms.events[0] ? { ...cms.events[0] } : null
+  );
   const [isNew, setIsNew] = useState(false);
+  const [ticketedForm, setTicketedForm] = useState<CmsTicketedEvent>(() =>
+    cloneTicketedEvent(cms.ticketedEvent)
+  );
+  const [newBookingNote, setNewBookingNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!eventForm && !isNew && cms.events.length > 0) {
@@ -78,17 +119,9 @@ export function EventsManagerSection({
     }
   }, [cms.events, eventForm, isNew]);
 
-  const [ticketedForm, setTicketedForm] = useState<CmsTicketedEvent>(() => ({
-    ...cms.ticketedEvent,
-    bookingNotes: [...(cms.ticketedEvent.bookingNotes ?? [])],
-    categories: (cms.ticketedEvent.categories ?? []).map((c) => ({ ...c })),
-  }));
-
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setTicketedForm(cloneTicketedEvent(cms.ticketedEvent));
+  }, [cms.ticketedEvent]);
 
   const filteredEvents = useMemo(() => {
     return cms.events.filter((ev) => {
@@ -109,8 +142,11 @@ export function EventsManagerSection({
   const actionConfig = getEntityPublishActionConfig({
     entityKind: 'event',
     selectedStatus: eventForm?.publishStatus,
+    isNew,
     canManageLifecycle,
   });
+
+  const hasExistingShow = Boolean(cms.ticketedEvent?.title?.trim());
 
   const handleSaveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,14 +161,9 @@ export function EventsManagerSection({
       return;
     }
 
-    const rawSlug =
-      eventForm.slug.trim() ||
-      eventForm.title
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '');
-    const cleanSlug = rawSlug || eventForm.id;
+    const cleanSlug = eventForm.slug.trim()
+      ? slugifyEntityLabel(eventForm.slug)
+      : slugifyEntityLabel(eventForm.title) || eventForm.id;
 
     const existingIndex = cms.events.findIndex((ev) => ev.id === eventForm.id);
     const previousEvent = existingIndex >= 0 ? cms.events[existingIndex] : undefined;
@@ -170,8 +201,10 @@ export function EventsManagerSection({
         mode: actionConfig.mode,
       });
 
+      const returnedEntity = saved.entity as CmsEvent | undefined;
       const persistedEvent: CmsEvent = {
         ...normalized,
+        ...(returnedEntity ?? {}),
         publishStatus: saved.publishStatus,
       };
       const nextCms = upsertEntityInCmsState(cms, 'events', persistedEvent, actor.email);
@@ -181,7 +214,7 @@ export function EventsManagerSection({
         saved.publishStatus === 'published';
 
       if (onEntitySaved) {
-        onEntitySaved(nextCms, {
+        await onEntitySaved(nextCms, {
           entityLabel: `event "${persistedEvent.title}"`,
           publishStatus: saved.publishStatus,
           refreshPublic,
@@ -194,10 +227,12 @@ export function EventsManagerSection({
       setEventForm(persistedEvent);
       setNotice(
         saved.publishStatus === 'published'
-          ? `Published event "${persistedEvent.title}" live.`
+          ? isNew
+            ? `Published "${persistedEvent.title}" live.`
+            : `Saved changes to "${persistedEvent.title}".`
           : saved.publishStatus === 'archived'
-            ? `Archived event "${persistedEvent.title}".`
-            : `Saved event "${persistedEvent.title}" to Firestore draft.`
+            ? `Saved changes to archived event "${persistedEvent.title}".`
+            : `Saved changes to draft event "${persistedEvent.title}".`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save event.');
@@ -224,7 +259,7 @@ export function EventsManagerSection({
           updatedAt: new Date().toISOString(),
         };
         if (onEntitySaved) {
-          onEntitySaved(nextCms, {
+          await onEntitySaved(nextCms, {
             entityLabel: `event "${existing.title}"`,
             publishStatus: 'archived',
             refreshPublic: existing.publishStatus === 'published',
@@ -232,15 +267,15 @@ export function EventsManagerSection({
         } else {
           onDraftSaved(nextCms);
         }
-        setEventForm(remaining[0] ?? null);
+        setEventForm(remaining[0] ? { ...remaining[0] } : null);
         setSelectedId(remaining[0]?.id ?? null);
       } else {
-        setEventForm(cms.events[0] ?? null);
+        setEventForm(cms.events[0] ? { ...cms.events[0] } : null);
         setSelectedId(cms.events[0]?.id ?? null);
       }
       setConfirmDelete(false);
       setIsNew(false);
-      setNotice('Event deleted.');
+      setNotice('Event removed.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete event.');
     } finally {
@@ -255,12 +290,15 @@ export function EventsManagerSection({
       id: ticketedForm.id.trim() || 'chenab-live-event',
       title: ticketedForm.title.trim(),
       subtitle: ticketedForm.subtitle.trim(),
+      associatedEventId: ticketedForm.associatedEventId?.trim() || '',
+      description: ticketedForm.description?.trim() || '',
+      showStatus: ticketedForm.showStatus ?? 'Announced',
       date: ticketedForm.date.trim(),
       doorsOpen: ticketedForm.doorsOpen.trim(),
       venueName: ticketedForm.venueName.trim(),
       venueAddress: ticketedForm.venueAddress.trim(),
       ageRestriction: ticketedForm.ageRestriction.trim(),
-      bookingNotes: ticketedForm.bookingNotes.filter((n) => n.trim().length > 0),
+      bookingNotes: ticketedForm.bookingNotes.map((n) => n.trim()).filter(Boolean),
       categories: ticketedForm.categories
         .filter((c) => c.name.trim().length > 0)
         .map((c) => ({
@@ -274,78 +312,129 @@ export function EventsManagerSection({
       isSamplePlaceholder: false,
     };
 
-    const nextCms: CmsState = {
-      ...cms,
-      ticketedEvent: cleaned,
-      updatedBy: actor.email,
-      updatedAt: new Date().toISOString(),
-    };
-
+    const targetMode: 'draft' | 'publish' = canManageLifecycle ? 'publish' : 'draft';
     setSaving(true);
     setNotice(null);
     setError(null);
     try {
       const token = await getToken();
       if (!token) throw new Error('Administrator session expired. Please sign in again.');
-      await saveDraftCms(token, actor, nextCms);
-      onDraftSaved(nextCms);
-      setTicketedForm(cleaned);
-      setNotice('Saved live ticketing showcase & categories to Firestore draft.');
+      const saved = await saveTicketedShowRecord(token, actor, {
+        ticketedEvent: cleaned,
+        mode: targetMode,
+      });
+
+      const nextCms: CmsState = {
+        ...cms,
+        ticketedEvent: saved.ticketedEvent,
+        updatedBy: actor.email,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (onShowSaved) {
+        await onShowSaved(nextCms, {
+          showTitle: saved.ticketedEvent.title || 'Show',
+          publishStatus: saved.publishStatus,
+        });
+      } else {
+        onDraftSaved(nextCms);
+      }
+
+      setTicketedForm(cloneTicketedEvent(saved.ticketedEvent));
+      setNotice(
+        saved.publishStatus === 'published'
+          ? hasExistingShow
+            ? `Saved changes to "${saved.ticketedEvent.title || 'Show'}" live.`
+            : `Published "${saved.ticketedEvent.title || 'Show'}" live.`
+          : 'Saved show updates for admin review.'
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save ticketed event configuration.');
+      setError(err instanceof Error ? err.message : 'Failed to save show details.');
     } finally {
       setSaving(false);
     }
   };
 
+  const handleSelectAssociatedEvent = (eventId: string) => {
+    const linked = cms.events.find((ev) => ev.id === eventId);
+    setTicketedForm((prev) => ({
+      ...prev,
+      associatedEventId: eventId,
+      ...(linked
+        ? {
+            title: prev.title || linked.title,
+            date: prev.date || linked.date,
+            doorsOpen: prev.doorsOpen || linked.time,
+            venueName: prev.venueName || linked.venue,
+            venueAddress: prev.venueAddress || linked.city,
+            description: prev.description || linked.description,
+            showStatus: linked.status,
+            posterImage: prev.posterImage || linked.posterImage || '',
+            posterMediaId: prev.posterMediaId || linked.posterMediaId,
+          }
+        : {}),
+    }));
+  };
+
   return (
     <div className="space-y-8">
-      <div className="flex flex-col gap-4 border-b border-[#222222] pb-6 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-4 border-b border-[#1E1E1E] pb-6 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="font-mono text-[11px] tracking-[0.18em] text-[#888888] uppercase">
-            Live Shows · Firestore events &amp; /ticket
-          </p>
-          <h1 className="mt-2 font-display text-3xl font-medium text-[#F5F5F5]">
-            Events Management
+          <h1 className="font-display text-3xl font-medium tracking-tight text-[#F5F5F5]">
+            Events &amp; Shows
           </h1>
-          <p className="mt-2 text-sm text-[#999999]">
-            Manage concert listings, lineups, event posters, and live ticket categories on /ticket.
+          <p className="mt-1.5 text-sm text-[#888888]">
+            Manage live event listings, posters, and ticketed show details.
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => setSubTab('events')}
-            className={`min-h-[40px] px-4 py-2 font-mono text-[11px] tracking-[0.12em] uppercase ${
+            onClick={() => {
+              setSubTab('events');
+              setNotice(null);
+              setError(null);
+            }}
+            className={`min-h-[38px] rounded-lg px-4 py-2 font-mono text-[11px] tracking-[0.1em] uppercase transition-colors ${
               subTab === 'events'
                 ? 'bg-[#F5F5F5] text-[#0A0A0A] font-semibold'
-                : 'border border-[#2E2E2E] text-[#CCCCCC] hover:border-[#F5F5F5]'
+                : 'border border-[#262626] bg-[#0D0D0D] text-[#999999] hover:border-[#3D3D3D] hover:text-[#F5F5F5]'
             }`}
           >
-            Event Listings ({cms.events.length})
+            Events ({cms.events.length})
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('ticketing')}
-            className={`min-h-[40px] px-4 py-2 font-mono text-[11px] tracking-[0.12em] uppercase ${
-              subTab === 'ticketing'
+            onClick={() => {
+              setSubTab('shows');
+              setNotice(null);
+              setError(null);
+            }}
+            className={`min-h-[38px] rounded-lg px-4 py-2 font-mono text-[11px] tracking-[0.1em] uppercase transition-colors ${
+              subTab === 'shows'
                 ? 'bg-[#F5F5F5] text-[#0A0A0A] font-semibold'
-                : 'border border-[#2E2E2E] text-[#CCCCCC] hover:border-[#F5F5F5]'
+                : 'border border-[#262626] bg-[#0D0D0D] text-[#999999] hover:border-[#3D3D3D] hover:text-[#F5F5F5]'
             }`}
           >
-            /ticket Categories ({ticketedForm.categories.length})
+            Shows &amp; Tickets ({ticketedForm.categories.length})
           </button>
         </div>
       </div>
 
       {notice ? (
-        <p role="status" className="border border-[#2E2E2E] bg-[#111111] px-4 py-3 text-xs text-[#F5F5F5]">
+        <p
+          role="status"
+          className="rounded-lg border border-[#2C2C2C] bg-[#121212] px-4 py-3 text-xs text-[#F5F5F5]"
+        >
           {notice}
         </p>
       ) : null}
       {error ? (
-        <p role="alert" className="border border-[#3A3A3A] bg-[#141414] px-4 py-3 text-xs text-[#F5F5F5]">
+        <p
+          role="alert"
+          className="rounded-lg border border-[#444444] bg-[#161616] px-4 py-3 text-xs text-[#F5F5F5]"
+        >
           {error}
         </p>
       ) : null}
@@ -353,16 +442,16 @@ export function EventsManagerSection({
       {subTab === 'events' ? (
         <>
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-            <div role="group" aria-label="Filter events by publish status" className="flex flex-wrap gap-1.5">
+            <div role="group" aria-label="Filter events by visibility" className="flex flex-wrap gap-1.5">
               {(['all', ...PUBLISH_STATUSES] as const).map((status) => (
                 <button
                   key={status}
                   type="button"
                   onClick={() => setStatusFilter(status)}
-                  className={`min-h-[36px] px-3 py-1.5 font-mono text-[11px] tracking-[0.12em] uppercase ${
+                  className={`min-h-[34px] rounded-md px-3.5 py-1.5 font-mono text-[11px] tracking-[0.1em] uppercase transition-colors ${
                     statusFilter === status
-                      ? 'bg-[#F5F5F5] text-[#0A0A0A]'
-                      : 'border border-[#242424] bg-[#0D0D0D] text-[#999999] hover:text-[#F5F5F5]'
+                      ? 'bg-[#F5F5F5] text-[#0A0A0A] font-semibold'
+                      : 'border border-[#242424] bg-[#0D0D0D] text-[#888888] hover:border-[#3A3A3A] hover:text-[#F5F5F5]'
                   }`}
                 >
                   {status}
@@ -376,7 +465,7 @@ export function EventsManagerSection({
                   Search events
                 </label>
                 <Search
-                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#777777]"
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#666666]"
                   aria-hidden="true"
                 />
                 <input
@@ -384,8 +473,8 @@ export function EventsManagerSection({
                   type="search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search title, venue, city..."
-                  className="h-10 w-full border border-[#262626] bg-[#0D0D0D] pl-9 pr-3 text-xs text-[#F5F5F5] placeholder:text-[#666666] focus:border-[#F5F5F5] focus:outline-none"
+                  placeholder="Search events..."
+                  className="h-10 w-full rounded-lg border border-[#242424] bg-[#0D0D0D] pl-9 pr-3 text-xs text-[#F5F5F5] placeholder:text-[#5E5E5E] focus:border-[#F5F5F5] focus:outline-none"
                 />
               </div>
 
@@ -400,7 +489,7 @@ export function EventsManagerSection({
                   setNotice(null);
                   setError(null);
                 }}
-                className="inline-flex min-h-[40px] shrink-0 items-center gap-2 bg-[#F5F5F5] px-5 py-2 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90"
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-lg bg-[#F5F5F5] px-5 py-2 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase transition-opacity hover:opacity-90"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>New Event</span>
@@ -411,14 +500,15 @@ export function EventsManagerSection({
           <div className="grid grid-cols-1 gap-8 xl:grid-cols-12">
             <div className="xl:col-span-4 space-y-2">
               {filteredEvents.length === 0 ? (
-                <div className="border border-[#222222] bg-[#0D0D0D] p-8 text-center">
-                  <p className="text-sm text-[#CCCCCC]">
-                    {cms.events.length === 0 ? 'No events created yet.' : 'No events match this filter.'}
+                <div className="rounded-xl border border-[#202020] bg-[#0D0D0D] p-8 text-center">
+                  <p className="text-sm text-[#BBBBBB]">
+                    {cms.events.length === 0 ? 'No events yet.' : 'No events match this filter.'}
                   </p>
                 </div>
               ) : (
                 filteredEvents.map((ev) => {
                   const active = ev.id === selectedId && !isNew;
+                  const status = ev.publishStatus ?? 'draft';
                   return (
                     <button
                       key={ev.id}
@@ -431,19 +521,23 @@ export function EventsManagerSection({
                         setNotice(null);
                         setError(null);
                       }}
-                      className={`w-full border p-4 text-left transition-colors ${
+                      className={`w-full rounded-xl border p-4 text-left transition-colors ${
                         active
-                          ? 'border-[#F5F5F5] bg-[#141414]'
-                          : 'border-[#222222] bg-[#0D0D0D] hover:border-[#444444]'
+                          ? 'border-[#F5F5F5] bg-[#131313]'
+                          : 'border-[#202020] bg-[#0C0C0C] hover:border-[#383838]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase">
-                        <span className="text-[#888888]">{ev.date}</span>
-                        <span className="border border-[#2A2A2A] px-2 py-0.5 text-[#CCCCCC]">
-                          {ev.publishStatus ?? 'draft'}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] text-[#777777] uppercase">
+                          {ev.date}
+                        </span>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase shrink-0 ${STATUS_BADGE_CLASSES[status]}`}
+                        >
+                          {status}
                         </span>
                       </div>
-                      <p className="mt-1.5 font-display text-base font-medium text-[#F5F5F5] truncate">
+                      <p className="mt-2 font-display text-base font-medium text-[#F5F5F5] truncate">
                         {ev.title}
                       </p>
                       <p className="mt-0.5 text-xs text-[#888888] truncate">
@@ -459,16 +553,25 @@ export function EventsManagerSection({
               {eventForm ? (
                 <form
                   onSubmit={handleSaveEvent}
-                  className="border border-[#242424] bg-[#0D0D0D] p-6 space-y-6"
+                  className="space-y-6 rounded-xl border border-[#222222] bg-[#0D0D0D] p-6 sm:p-7"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#202020] pb-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1E1E1E] pb-5">
                     <div>
-                      <p className="font-mono text-[10px] tracking-[0.14em] text-[#888888] uppercase">
-                        {isNew ? 'Creating New Event' : `Editing · ${eventForm.id}`}
+                      <div className="flex items-center gap-2.5">
+                        <h2 className="font-display text-xl font-medium text-[#F5F5F5]">
+                          {eventForm.title || (isNew ? 'New Event' : 'Edit Event')}
+                        </h2>
+                        {!isNew ? (
+                          <span
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase ${STATUS_BADGE_CLASSES[eventForm.publishStatus ?? 'draft']}`}
+                          >
+                            {eventForm.publishStatus ?? 'draft'}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-xs text-[#777777]">
+                        {isNew ? 'Add event details to publish live.' : 'Update event details below.'}
                       </p>
-                      <h2 className="mt-1 font-display text-xl font-medium text-[#F5F5F5]">
-                        {eventForm.title || 'Untitled Event'}
-                      </h2>
                     </div>
 
                     {canManageLifecycle && !isNew ? (
@@ -478,14 +581,14 @@ export function EventsManagerSection({
                             type="button"
                             disabled={deleting}
                             onClick={() => void handleDeleteEvent()}
-                            className="min-h-[34px] bg-[#F5F5F5] px-3 py-1 font-mono text-[10px] font-semibold uppercase text-[#0A0A0A]"
+                            className="min-h-[34px] rounded-md bg-[#F5F5F5] px-3 py-1 font-mono text-[10px] font-semibold uppercase text-[#0A0A0A]"
                           >
-                            {deleting ? 'Deleting...' : 'Confirm Delete'}
+                            {deleting ? 'Deleting...' : 'Confirm'}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDelete(false)}
-                            className="min-h-[34px] border border-[#2E2E2E] px-3 py-1 font-mono text-[10px] uppercase text-[#CCCCCC]"
+                            className="min-h-[34px] rounded-md border border-[#2E2E2E] px-3 py-1 font-mono text-[10px] uppercase text-[#CCCCCC]"
                           >
                             Cancel
                           </button>
@@ -494,7 +597,7 @@ export function EventsManagerSection({
                         <button
                           type="button"
                           onClick={() => setConfirmDelete(true)}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 border border-[#2E2E2E] px-3 py-1.5 font-mono text-[10px] uppercase text-[#AAAAAA] hover:border-[#F5F5F5] hover:text-[#F5F5F5]"
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#2A2A2A] px-3 py-1.5 font-mono text-[10px] uppercase text-[#999999] hover:border-[#F5F5F5] hover:text-[#F5F5F5]"
                         >
                           <Trash2 className="h-3 w-3" aria-hidden="true" />
                           <span>Delete</span>
@@ -503,13 +606,13 @@ export function EventsManagerSection({
                     ) : null}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
                     <div className="sm:col-span-2">
                       <label
                         htmlFor="ev-title"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
                       >
-                        Event Title *
+                        Event Name *
                       </label>
                       <input
                         id="ev-title"
@@ -517,78 +620,17 @@ export function EventsManagerSection({
                         required
                         value={eventForm.title}
                         onChange={(e) => setEventForm({ ...eventForm, title: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="ev-publish-status"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                      >
-                        Publish Status
-                      </label>
-                      <select
-                        id="ev-publish-status"
-                        disabled={!canManageLifecycle}
-                        value={eventForm.publishStatus ?? 'draft'}
-                        onChange={(e) =>
-                          setEventForm({
-                            ...eventForm,
-                            publishStatus: e.target.value as PublishStatus,
-                          })
-                        }
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 font-mono text-xs uppercase text-[#F5F5F5] disabled:opacity-50"
-                      >
-                        {PUBLISH_STATUSES.map((s) => (
-                          <option key={s} value={s} className="bg-[#0A0A0A]">
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="ev-date"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                      >
-                        Date *
-                      </label>
-                      <input
-                        id="ev-date"
-                        type="text"
-                        required
-                        value={eventForm.date}
-                        placeholder="2027-02-14"
-                        onChange={(e) => setEventForm({ ...eventForm, date: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 font-mono text-xs text-[#F5F5F5]"
-                      />
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="ev-time"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                      >
-                        Time *
-                      </label>
-                      <input
-                        id="ev-time"
-                        type="text"
-                        required
-                        value={eventForm.time}
-                        onChange={(e) => setEventForm({ ...eventForm, time: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 font-mono text-xs text-[#F5F5F5]"
+                        placeholder="Event title"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-sm text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
                       />
                     </div>
 
                     <div>
                       <label
                         htmlFor="ev-status"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
                       >
-                        Event Status
+                        Status
                       </label>
                       <select
                         id="ev-status"
@@ -596,7 +638,7 @@ export function EventsManagerSection({
                         onChange={(e) =>
                           setEventForm({ ...eventForm, status: e.target.value as EventStatus })
                         }
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
                       >
                         {EVENT_STATUSES.map((st) => (
                           <option key={st} value={st} className="bg-[#0A0A0A]">
@@ -608,8 +650,59 @@ export function EventsManagerSection({
 
                     <div>
                       <label
+                        htmlFor="ev-date"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+                      >
+                        Date *
+                      </label>
+                      <input
+                        id="ev-date"
+                        type="text"
+                        required
+                        value={eventForm.date}
+                        placeholder="2027-02-14"
+                        onChange={(e) => setEventForm({ ...eventForm, date: e.target.value })}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 font-mono text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="ev-time"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+                      >
+                        Time *
+                      </label>
+                      <input
+                        id="ev-time"
+                        type="text"
+                        required
+                        value={eventForm.time}
+                        onChange={(e) => setEventForm({ ...eventForm, time: e.target.value })}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 font-mono text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="ev-ticket-path"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+                      >
+                        Ticketing Link
+                      </label>
+                      <input
+                        id="ev-ticket-path"
+                        type="text"
+                        value={eventForm.ticketPath}
+                        onChange={(e) => setEventForm({ ...eventForm, ticketPath: e.target.value })}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 font-mono text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label
                         htmlFor="ev-venue"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
                       >
                         Venue *
                       </label>
@@ -619,14 +712,14 @@ export function EventsManagerSection({
                         required
                         value={eventForm.venue}
                         onChange={(e) => setEventForm({ ...eventForm, venue: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
                       />
                     </div>
 
                     <div>
                       <label
                         htmlFor="ev-city"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                        className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
                       >
                         City *
                       </label>
@@ -636,63 +729,14 @@ export function EventsManagerSection({
                         required
                         value={eventForm.city}
                         onChange={(e) => setEventForm({ ...eventForm, city: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
                       />
                     </div>
-
-                    <div>
-                      <label
-                        htmlFor="ev-ticket-path"
-                        className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                      >
-                        Ticket Path / Link
-                      </label>
-                      <input
-                        id="ev-ticket-path"
-                        type="text"
-                        value={eventForm.ticketPath}
-                        onChange={(e) => setEventForm({ ...eventForm, ticketPath: e.target.value })}
-                        className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 font-mono text-xs text-[#F5F5F5]"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="ev-lineup"
-                      className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                    >
-                      Lineup Note
-                    </label>
-                    <input
-                      id="ev-lineup"
-                      type="text"
-                      value={eventForm.lineupNote}
-                      onChange={(e) => setEventForm({ ...eventForm, lineupNote: e.target.value })}
-                      className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="ev-description"
-                      className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-                    >
-                      Description *
-                    </label>
-                    <textarea
-                      id="ev-description"
-                      rows={3}
-                      required
-                      value={eventForm.description}
-                      onChange={(e) => setEventForm({ ...eventForm, description: e.target.value })}
-                      className="mt-1.5 w-full border border-[#2A2A2A] bg-[#0A0A0A] p-3 text-xs text-[#F5F5F5]"
-                    />
                   </div>
 
                   <CmsImageField
                     label="Event Poster (3:4)"
-                    description="Vertical poster rendered on /events and /."
+                    description="Vertical poster shown on the Events page."
                     mediaId={eventForm.posterMediaId}
                     imageUrl={eventForm.posterImage}
                     aspectClass="aspect-[3/4]"
@@ -715,21 +759,55 @@ export function EventsManagerSection({
                     }}
                   />
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#202020] pt-5">
-                    <p className="font-mono text-[11px] text-[#777777]">{actionConfig.helperText}</p>
+                  <div>
+                    <label
+                      htmlFor="ev-lineup"
+                      className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+                    >
+                      Lineup Note
+                    </label>
+                    <input
+                      id="ev-lineup"
+                      type="text"
+                      value={eventForm.lineupNote}
+                      onChange={(e) => setEventForm({ ...eventForm, lineupNote: e.target.value })}
+                      placeholder="Performing artists or session details"
+                      className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="ev-description"
+                      className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+                    >
+                      Description *
+                    </label>
+                    <textarea
+                      id="ev-description"
+                      rows={3}
+                      required
+                      value={eventForm.description}
+                      onChange={(e) => setEventForm({ ...eventForm, description: e.target.value })}
+                      className="mt-1.5 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] p-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E1E1E] pt-5">
+                    <p className="text-xs text-[#777777]">{actionConfig.helperText}</p>
                     <button
                       type="submit"
                       disabled={saving}
-                      className="inline-flex min-h-[42px] items-center bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
+                      className="inline-flex min-h-[42px] items-center rounded-lg bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                       {saving ? actionConfig.savingLabel : actionConfig.idleLabel}
                     </button>
                   </div>
                 </form>
               ) : (
-                <div className="border border-[#222222] bg-[#0D0D0D] p-12 text-center">
+                <div className="rounded-xl border border-[#202020] bg-[#0D0D0D] p-12 text-center">
                   <p className="font-display text-base text-[#F5F5F5]">
-                    Select an event or click New Event.
+                    Select an event or add a new one.
                   </p>
                 </div>
               )}
@@ -737,25 +815,26 @@ export function EventsManagerSection({
           </div>
         </>
       ) : (
-        /* /ticket Showcase & Category Builder */
+        /* Shows & Tickets Showcase Editor */
         <form
           onSubmit={handleSaveTicketedShowcase}
-          className="border border-[#242424] bg-[#0D0D0D] p-6 space-y-6"
+          className="space-y-6 rounded-xl border border-[#222222] bg-[#0D0D0D] p-6 sm:p-7"
         >
-          <div className="border-b border-[#202020] pb-4">
+          <div className="border-b border-[#1E1E1E] pb-5">
             <h2 className="font-display text-xl font-medium text-[#F5F5F5]">
-              Featured Ticketing Showcase (/ticket)
+              Featured Show &amp; Tickets
             </h2>
-            <p className="mt-1 text-xs text-[#888888]">
-              Controls the ticketed event details and pricing categories shown on /ticket.
+            <p className="mt-1 text-xs text-[#777777]">
+              Updates the live Tickets page directly with venue details, status, description, and
+              ticket tiers.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
             <div className="sm:col-span-2">
               <label
                 htmlFor="tk-title"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
               >
                 Show Title
               </label>
@@ -764,30 +843,98 @@ export function EventsManagerSection({
                 type="text"
                 value={ticketedForm.title}
                 onChange={(e) => setTicketedForm({ ...ticketedForm, title: e.target.value })}
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                placeholder="Live show name"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-sm text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
               />
             </div>
 
             <div>
               <label
-                htmlFor="tk-date"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                htmlFor="tk-show-status"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
               >
-                Event Date
+                Show Status
+              </label>
+              <select
+                id="tk-show-status"
+                value={ticketedForm.showStatus ?? 'Announced'}
+                onChange={(e) =>
+                  setTicketedForm({
+                    ...ticketedForm,
+                    showStatus: e.target.value as EventStatus,
+                  })
+                }
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+              >
+                {EVENT_STATUSES.map((st) => (
+                  <option key={st} value={st} className="bg-[#0A0A0A]">
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label
+                htmlFor="tk-subtitle"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+              >
+                Subtitle
+              </label>
+              <input
+                id="tk-subtitle"
+                type="text"
+                value={ticketedForm.subtitle}
+                onChange={(e) => setTicketedForm({ ...ticketedForm, subtitle: e.target.value })}
+                placeholder="Short one-line summary"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="tk-associated-event"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+              >
+                Associated Event
+              </label>
+              <select
+                id="tk-associated-event"
+                value={ticketedForm.associatedEventId ?? ''}
+                onChange={(e) => handleSelectAssociatedEvent(e.target.value)}
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+              >
+                <option value="" className="bg-[#0A0A0A]">
+                  None / Standalone Show
+                </option>
+                {cms.events.map((ev) => (
+                  <option key={ev.id} value={ev.id} className="bg-[#0A0A0A]">
+                    {ev.title} ({ev.date})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="tk-date"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+              >
+                Date
               </label>
               <input
                 id="tk-date"
                 type="text"
                 value={ticketedForm.date}
                 onChange={(e) => setTicketedForm({ ...ticketedForm, date: e.target.value })}
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
               />
             </div>
 
             <div>
               <label
                 htmlFor="tk-doors"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
               >
                 Doors Open
               </label>
@@ -796,32 +943,16 @@ export function EventsManagerSection({
                 type="text"
                 value={ticketedForm.doorsOpen}
                 onChange={(e) => setTicketedForm({ ...ticketedForm, doorsOpen: e.target.value })}
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="tk-venue-name"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
-              >
-                Venue Name
-              </label>
-              <input
-                id="tk-venue-name"
-                type="text"
-                value={ticketedForm.venueName}
-                onChange={(e) => setTicketedForm({ ...ticketedForm, venueName: e.target.value })}
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
               />
             </div>
 
             <div>
               <label
                 htmlFor="tk-age"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
               >
-                Age Restriction
+                Entry / Age Note
               </label>
               <input
                 id="tk-age"
@@ -830,14 +961,30 @@ export function EventsManagerSection({
                 onChange={(e) =>
                   setTicketedForm({ ...ticketedForm, ageRestriction: e.target.value })
                 }
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
               />
             </div>
 
-            <div className="sm:col-span-3">
+            <div>
+              <label
+                htmlFor="tk-venue-name"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+              >
+                Venue Name
+              </label>
+              <input
+                id="tk-venue-name"
+                type="text"
+                value={ticketedForm.venueName}
+                onChange={(e) => setTicketedForm({ ...ticketedForm, venueName: e.target.value })}
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
               <label
                 htmlFor="tk-address"
-                className="block font-mono text-[10px] tracking-[0.14em] text-[#AAAAAA] uppercase"
+                className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
               >
                 Venue Address
               </label>
@@ -846,14 +993,31 @@ export function EventsManagerSection({
                 type="text"
                 value={ticketedForm.venueAddress}
                 onChange={(e) => setTicketedForm({ ...ticketedForm, venueAddress: e.target.value })}
-                className="mt-1.5 h-10 w-full border border-[#2A2A2A] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5]"
+                className="mt-1.5 h-10 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] px-3.5 text-xs text-[#F5F5F5] focus:border-[#F5F5F5] focus:outline-none"
               />
             </div>
           </div>
 
+          <div>
+            <label
+              htmlFor="tk-description"
+              className="block font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase"
+            >
+              Show Description
+            </label>
+            <textarea
+              id="tk-description"
+              rows={3}
+              value={ticketedForm.description ?? ''}
+              onChange={(e) => setTicketedForm({ ...ticketedForm, description: e.target.value })}
+              placeholder="Overview shown on the Tickets page..."
+              className="mt-1.5 w-full rounded-lg border border-[#282828] bg-[#0A0A0A] p-3.5 text-xs text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
+            />
+          </div>
+
           <CmsImageField
-            label="Primary /ticket Event Poster"
-            description="Vertical 3:4 poster displayed on /ticket."
+            label="Show Poster (3:4)"
+            description="Vertical poster shown on the Tickets page."
             mediaId={ticketedForm.posterMediaId}
             imageUrl={ticketedForm.posterImage}
             aspectClass="aspect-[3/4]"
@@ -880,10 +1044,10 @@ export function EventsManagerSection({
             }}
           />
 
-          {/* Ticket Categories Builder */}
-          <div className="border-t border-[#202020] pt-5 space-y-3">
+          {/* Ticket Categories */}
+          <div className="space-y-3 border-t border-[#1E1E1E] pt-5">
             <div className="flex items-center justify-between">
-              <p className="font-mono text-[11px] tracking-[0.14em] text-[#CCCCCC] uppercase">
+              <p className="font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase">
                 Ticket Categories ({ticketedForm.categories.length})
               </p>
               <button
@@ -894,7 +1058,7 @@ export function EventsManagerSection({
                     categories: [...ticketedForm.categories, createEmptyTicketCategory()],
                   })
                 }
-                className="inline-flex min-h-[34px] items-center gap-1 border border-[#2E2E2E] px-3 py-1 font-mono text-[10px] uppercase text-[#F5F5F5] hover:border-[#F5F5F5]"
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#2C2C2C] px-3 py-1 font-mono text-[10px] uppercase text-[#F5F5F5] hover:border-[#F5F5F5]"
               >
                 <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>Add Tier</span>
@@ -902,15 +1066,15 @@ export function EventsManagerSection({
             </div>
 
             {ticketedForm.categories.length === 0 ? (
-              <p className="border border-[#202020] bg-[#0A0A0A] p-4 text-xs text-[#888888]">
-                No ticket categories configured yet. Add a tier when ticket sales open.
+              <p className="rounded-lg border border-[#1E1E1E] bg-[#0A0A0A] p-4 text-xs text-[#777777]">
+                No ticket categories configured yet.
               </p>
             ) : (
               <div className="space-y-3">
                 {ticketedForm.categories.map((cat, idx) => (
                   <div
                     key={cat.id}
-                    className="grid grid-cols-1 gap-3 border border-[#222222] bg-[#0A0A0A] p-4 sm:grid-cols-12 sm:items-end"
+                    className="grid grid-cols-1 gap-3 rounded-xl border border-[#222222] bg-[#0A0A0A] p-4 sm:grid-cols-12 sm:items-end"
                   >
                     <div className="sm:col-span-3">
                       <label className="block font-mono text-[10px] text-[#888888] uppercase">
@@ -927,7 +1091,7 @@ export function EventsManagerSection({
                             ),
                           })
                         }
-                        className="mt-1 h-9 w-full border border-[#262626] bg-[#0D0D0D] px-2.5 text-xs text-[#F5F5F5]"
+                        className="mt-1 h-9 w-full rounded-md border border-[#262626] bg-[#0D0D0D] px-2.5 text-xs text-[#F5F5F5]"
                       />
                     </div>
                     <div className="sm:col-span-3">
@@ -945,7 +1109,7 @@ export function EventsManagerSection({
                             ),
                           })
                         }
-                        className="mt-1 h-9 w-full border border-[#262626] bg-[#0D0D0D] px-2.5 text-xs text-[#F5F5F5]"
+                        className="mt-1 h-9 w-full rounded-md border border-[#262626] bg-[#0D0D0D] px-2.5 text-xs text-[#F5F5F5]"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -964,7 +1128,7 @@ export function EventsManagerSection({
                             ),
                           })
                         }
-                        className="mt-1 h-9 w-full border border-[#262626] bg-[#0D0D0D] px-2.5 font-mono text-xs text-[#F5F5F5]"
+                        className="mt-1 h-9 w-full rounded-md border border-[#262626] bg-[#0D0D0D] px-2.5 font-mono text-xs text-[#F5F5F5]"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -983,10 +1147,10 @@ export function EventsManagerSection({
                             ),
                           })
                         }
-                        className="mt-1 h-9 w-full border border-[#262626] bg-[#0D0D0D] px-2.5 font-mono text-xs text-[#F5F5F5]"
+                        className="mt-1 h-9 w-full rounded-md border border-[#262626] bg-[#0D0D0D] px-2.5 font-mono text-xs text-[#F5F5F5]"
                       />
                     </div>
-                    <div className="sm:col-span-2 flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 sm:col-span-2">
                       <div className="w-16">
                         <label className="block font-mono text-[10px] text-[#888888] uppercase">
                           Max/Ord
@@ -1004,7 +1168,7 @@ export function EventsManagerSection({
                               ),
                             })
                           }
-                          className="mt-1 h-9 w-full border border-[#262626] bg-[#0D0D0D] px-2 font-mono text-xs text-[#F5F5F5]"
+                          className="mt-1 h-9 w-full rounded-md border border-[#262626] bg-[#0D0D0D] px-2 font-mono text-xs text-[#F5F5F5]"
                         />
                       </div>
                       <button
@@ -1016,7 +1180,7 @@ export function EventsManagerSection({
                             categories: ticketedForm.categories.filter((_, i) => i !== idx),
                           })
                         }
-                        className="mt-4 inline-flex h-9 w-9 items-center justify-center border border-[#262626] text-[#888888] hover:text-[#F5F5F5]"
+                        className="mt-4 inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#262626] text-[#888888] hover:text-[#F5F5F5]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1027,13 +1191,95 @@ export function EventsManagerSection({
             )}
           </div>
 
-          <div className="flex justify-end border-t border-[#202020] pt-5">
+          {/* Booking Notes */}
+          <div className="space-y-3 border-t border-[#1E1E1E] pt-5">
+            <p className="font-mono text-[10px] tracking-[0.14em] text-[#999999] uppercase">
+              Booking Notes ({ticketedForm.bookingNotes.length})
+            </p>
+            {ticketedForm.bookingNotes.length > 0 ? (
+              <ul className="space-y-2">
+                {ticketedForm.bookingNotes.map((note, idx) => (
+                  <li
+                    key={`${idx}-${note.slice(0, 12)}`}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[#1E1E1E] bg-[#0A0A0A] px-3.5 py-2 text-xs text-[#CCCCCC]"
+                  >
+                    <span className="min-w-0 flex-1">{note}</span>
+                    <button
+                      type="button"
+                      aria-label="Remove booking note"
+                      onClick={() =>
+                        setTicketedForm({
+                          ...ticketedForm,
+                          bookingNotes: ticketedForm.bookingNotes.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="text-[#777777] hover:text-[#F5F5F5]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newBookingNote}
+                onChange={(e) => setNewBookingNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (!newBookingNote.trim()) return;
+                    setTicketedForm({
+                      ...ticketedForm,
+                      bookingNotes: [...ticketedForm.bookingNotes, newBookingNote.trim()],
+                    });
+                    setNewBookingNote('');
+                  }
+                }}
+                placeholder="Add entry or booking note..."
+                className="h-9 flex-1 rounded-lg border border-[#262626] bg-[#0A0A0A] px-3 text-xs text-[#F5F5F5] placeholder:text-[#555555] focus:border-[#F5F5F5] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!newBookingNote.trim()) return;
+                  setTicketedForm({
+                    ...ticketedForm,
+                    bookingNotes: [...ticketedForm.bookingNotes, newBookingNote.trim()],
+                  });
+                  setNewBookingNote('');
+                }}
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-[#2C2C2C] px-3.5 font-mono text-[10px] uppercase text-[#F5F5F5] hover:border-[#F5F5F5]"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>Add</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E1E1E] pt-5">
+            <p className="text-xs text-[#777777]">
+              {canManageLifecycle
+                ? hasExistingShow
+                  ? 'Updates this show directly on the live Tickets page.'
+                  : 'Publishes this show live to the Tickets page.'
+                : 'Saves updates locally. Admin or Super Admin role is required to publish live.'}
+            </p>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex min-h-[42px] items-center bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90 disabled:opacity-50"
+              className="inline-flex min-h-[42px] items-center rounded-lg bg-[#F5F5F5] px-6 py-2.5 text-xs font-semibold tracking-[0.12em] text-[#0A0A0A] uppercase transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              {saving ? 'Saving Draft...' : 'Save Ticketing Showcase'}
+              {saving
+                ? hasExistingShow
+                  ? 'Saving Changes...'
+                  : 'Publishing...'
+                : canManageLifecycle
+                  ? hasExistingShow
+                    ? 'Save Changes'
+                    : 'Publish'
+                  : 'Save Changes'}
             </button>
           </div>
         </form>

@@ -22,7 +22,15 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
 
   if (!artist) return null;
 
-  const artistReleases = releases.filter((item) => item.artistSlug === artist.slug);
+  const artistReleases = releases.filter((item) => {
+    if (item.artistSlug === artist.slug) return true;
+    if (item.featuredArtistSlugs?.includes(artist.slug)) return true;
+    return (
+      item.featuredArtists?.some(
+        (name) => name.trim().toLowerCase() === artist.name.trim().toLowerCase()
+      ) ?? false
+    );
+  });
 
   return (
     <div
@@ -89,7 +97,14 @@ export function ArtistModal({ artist, releases, onClose }: ArtistModalProps) {
                         className="flex items-center justify-between gap-4 py-2.5 text-sm"
                       >
                         <div>
-                          <p className="text-[#F5F5F5]">{item.title}</p>
+                          <p className="text-[#F5F5F5]">
+                            {item.title}
+                            {item.artistSlug !== artist.slug ? (
+                              <span className="ml-2 font-mono text-[10px] tracking-[0.12em] text-[#888888] uppercase">
+                                Featured
+                              </span>
+                            ) : null}
+                          </p>
                           <p className="font-mono text-xs text-[#888888]">
                             {item.catalogNumber} · {item.releaseType} · {item.releaseDate}
                           </p>

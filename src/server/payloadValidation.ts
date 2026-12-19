@@ -87,6 +87,9 @@ const TICKETED_EVENT_KEYS = new Set([
   'id',
   'title',
   'subtitle',
+  'associatedEventId',
+  'description',
+  'showStatus',
   'date',
   'doorsOpen',
   'venueName',
@@ -112,6 +115,8 @@ const RELEASE_KEYS = new Set([
   'title',
   'artistName',
   'artistSlug',
+  'featuredArtists',
+  'featuredArtistSlugs',
   'releaseType',
   'releaseDate',
   'streamingUrl',
@@ -426,6 +431,54 @@ export function validateAndSanitizeRelease(
     });
   }
 
+  let featuredArtists: string[] | undefined;
+  if (r.featuredArtists !== undefined) {
+    if (!Array.isArray(r.featuredArtists) || r.featuredArtists.length > 20) {
+      return {
+        ok: false,
+        error: `${label}.featuredArtists must be an array of at most 20 names.`,
+      };
+    }
+    featuredArtists = [];
+    for (const entry of r.featuredArtists) {
+      if (typeof entry !== 'string') {
+        return { ok: false, error: `Invalid entry in ${label}.featuredArtists.` };
+      }
+      const trimmed = entry.trim();
+      if (trimmed.length === 0) continue;
+      if (trimmed.length > 120) {
+        return { ok: false, error: `Featured artist name too long in ${label}.` };
+      }
+      if (!featuredArtists.includes(trimmed)) {
+        featuredArtists.push(trimmed);
+      }
+    }
+  }
+
+  let featuredArtistSlugs: string[] | undefined;
+  if (r.featuredArtistSlugs !== undefined) {
+    if (!Array.isArray(r.featuredArtistSlugs) || r.featuredArtistSlugs.length > 20) {
+      return {
+        ok: false,
+        error: `${label}.featuredArtistSlugs must be an array of at most 20 slugs.`,
+      };
+    }
+    featuredArtistSlugs = [];
+    for (const entry of r.featuredArtistSlugs) {
+      if (typeof entry !== 'string') {
+        return { ok: false, error: `Invalid entry in ${label}.featuredArtistSlugs.` };
+      }
+      const trimmed = entry.trim();
+      if (trimmed.length === 0) continue;
+      if (trimmed.length > 128) {
+        return { ok: false, error: `Featured artist slug too long in ${label}.` };
+      }
+      if (!featuredArtistSlugs.includes(trimmed)) {
+        featuredArtistSlugs.push(trimmed);
+      }
+    }
+  }
+
   return {
     ok: true,
     release: {
@@ -434,6 +487,8 @@ export function validateAndSanitizeRelease(
       title: r.title,
       artistName: r.artistName,
       artistSlug: r.artistSlug,
+      ...(featuredArtists !== undefined ? { featuredArtists } : {}),
+      ...(featuredArtistSlugs !== undefined ? { featuredArtistSlugs } : {}),
       releaseType: r.releaseType as ReleaseType,
       releaseDate: r.releaseDate,
       streamingUrl: r.streamingUrl.trim(),
@@ -724,96 +779,11 @@ export function validateAndSanitizeCmsPayload(
   }
 
   // ticketedEvent
-  if (!isPlainObject(rawCms.ticketedEvent)) {
-    return { ok: false, error: 'Missing or invalid ticketedEvent object.' };
+  const teResult = validateAndSanitizeTicketedEvent(rawCms.ticketedEvent, options);
+  if (!teResult.ok) {
+    return teResult;
   }
-  const unexpectedTicketed = findUnexpectedKey(rawCms.ticketedEvent, TICKETED_EVENT_KEYS);
-  if (unexpectedTicketed) {
-    return { ok: false, error: `Unexpected field "${unexpectedTicketed}" in ticketedEvent.` };
-  }
-  const te = rawCms.ticketedEvent;
-  if (
-    !isStringWithin(te.id, 0, 128) ||
-    (te.id !== '' && !DOC_ID_RE.test(te.id)) ||
-    !isStringWithin(te.title, 0, 180) ||
-    (te.subtitle !== undefined && !isStringWithin(te.subtitle, 0, 300)) ||
-    (te.date !== undefined && !isStringWithin(te.date, 0, 100)) ||
-    (te.doorsOpen !== undefined && !isStringWithin(te.doorsOpen, 0, 100)) ||
-    (te.venueName !== undefined && !isStringWithin(te.venueName, 0, 180)) ||
-    (te.venueAddress !== undefined && !isStringWithin(te.venueAddress, 0, 300)) ||
-    (te.ageRestriction !== undefined && !isStringWithin(te.ageRestriction, 0, 120)) ||
-    (te.posterImage !== undefined &&
-      !isSafeMediaImageUrl(te.posterImage, true, options.allowLocalDevUrls)) ||
-    (te.posterMediaId !== undefined && !isStringWithin(te.posterMediaId, 0, 128)) ||
-    (te.isSamplePlaceholder !== undefined && typeof te.isSamplePlaceholder !== 'boolean')
-  ) {
-    return { ok: false, error: 'Invalid or unsafe ticketedEvent fields.' };
-  }
-
-  const bookingNotes: string[] = [];
-  if (te.bookingNotes !== undefined) {
-    if (!Array.isArray(te.bookingNotes) || te.bookingNotes.length > 20) {
-      return { ok: false, error: 'ticketedEvent.bookingNotes must contain at most 20 strings.' };
-    }
-    for (const note of te.bookingNotes) {
-      if (!isStringWithin(note, 0, 500)) {
-        return { ok: false, error: 'Invalid entry in ticketedEvent.bookingNotes.' };
-      }
-      bookingNotes.push(note);
-    }
-  }
-
-  const categories: TicketCategory[] = [];
-  if (te.categories !== undefined) {
-    if (!Array.isArray(te.categories) || te.categories.length > 20) {
-      return { ok: false, error: 'ticketedEvent.categories must contain at most 20 entries.' };
-    }
-    for (const cat of te.categories) {
-      if (!isPlainObject(cat)) {
-        return { ok: false, error: 'Invalid ticket category object.' };
-      }
-      const unexpectedCat = findUnexpectedKey(cat, TICKET_CATEGORY_KEYS);
-      if (unexpectedCat) {
-        return { ok: false, error: `Unexpected field "${unexpectedCat}" in ticket category.` };
-      }
-      if (
-        !isStringWithin(cat.id, 1, 128) ||
-        !isStringWithin(cat.name, 1, 120) ||
-        !isStringWithin(cat.description, 0, 400) ||
-        !isFiniteNumberBetween(cat.priceInr, 0, 1_000_000) ||
-        !isFiniteNumberBetween(cat.availableQuantity, 0, 100_000) ||
-        !isFiniteNumberBetween(cat.maxPerOrder, 1, 100)
-      ) {
-        return { ok: false, error: 'Invalid ticket category field values.' };
-      }
-      categories.push({
-        id: cat.id,
-        name: cat.name,
-        description: cat.description,
-        priceInr: cat.priceInr,
-        availableQuantity: cat.availableQuantity,
-        maxPerOrder: cat.maxPerOrder,
-      });
-    }
-  }
-
-  const ticketedEvent: CmsTicketedEvent = {
-    id: te.id,
-    title: te.title,
-    subtitle: typeof te.subtitle === 'string' ? te.subtitle : '',
-    date: typeof te.date === 'string' ? te.date : '',
-    doorsOpen: typeof te.doorsOpen === 'string' ? te.doorsOpen : '',
-    venueName: typeof te.venueName === 'string' ? te.venueName : '',
-    venueAddress: typeof te.venueAddress === 'string' ? te.venueAddress : '',
-    ageRestriction: typeof te.ageRestriction === 'string' ? te.ageRestriction : '',
-    posterImage: typeof te.posterImage === 'string' ? te.posterImage.trim() : '',
-    ...(typeof te.posterMediaId === 'string' ? { posterMediaId: te.posterMediaId } : {}),
-    bookingNotes,
-    categories,
-    ...(typeof te.isSamplePlaceholder === 'boolean'
-      ? { isSamplePlaceholder: te.isSamplePlaceholder }
-      : {}),
-  };
+  const ticketedEvent = teResult.ticketedEvent;
 
   // releases
   if (!Array.isArray(rawCms.releases) || rawCms.releases.length > 100) {
@@ -1026,4 +996,365 @@ export function validateAndSanitizeCmsPayload(
   };
 
   return { ok: true, cms: sanitizedCms };
+}
+
+export function validateAndSanitizeTicketedEvent(
+  rawTe: unknown,
+  options: { allowLocalDevUrls: boolean }
+): { ok: true; ticketedEvent: CmsTicketedEvent } | { ok: false; error: string } {
+  if (!isPlainObject(rawTe)) {
+    return { ok: false, error: 'Missing or invalid ticketedEvent object.' };
+  }
+  const unexpectedTicketed = findUnexpectedKey(rawTe, TICKETED_EVENT_KEYS);
+  if (unexpectedTicketed) {
+    return { ok: false, error: `Unexpected field "${unexpectedTicketed}" in ticketedEvent.` };
+  }
+  const te = rawTe;
+  if (
+    !isStringWithin(te.id, 0, 128) ||
+    (te.id !== '' && !DOC_ID_RE.test(te.id)) ||
+    !isStringWithin(te.title, 0, 180) ||
+    (te.subtitle !== undefined && !isStringWithin(te.subtitle, 0, 300)) ||
+    (te.associatedEventId !== undefined && !isStringWithin(te.associatedEventId, 0, 128)) ||
+    (te.description !== undefined && !isStringWithin(te.description, 0, 2000)) ||
+    (te.showStatus !== undefined &&
+      (typeof te.showStatus !== 'string' || !VALID_EVENT_STATUSES.has(te.showStatus))) ||
+    (te.date !== undefined && !isStringWithin(te.date, 0, 100)) ||
+    (te.doorsOpen !== undefined && !isStringWithin(te.doorsOpen, 0, 100)) ||
+    (te.venueName !== undefined && !isStringWithin(te.venueName, 0, 180)) ||
+    (te.venueAddress !== undefined && !isStringWithin(te.venueAddress, 0, 300)) ||
+    (te.ageRestriction !== undefined && !isStringWithin(te.ageRestriction, 0, 120)) ||
+    (te.posterImage !== undefined &&
+      !isSafeMediaImageUrl(te.posterImage, true, options.allowLocalDevUrls)) ||
+    (te.posterMediaId !== undefined && !isStringWithin(te.posterMediaId, 0, 128)) ||
+    (te.isSamplePlaceholder !== undefined && typeof te.isSamplePlaceholder !== 'boolean')
+  ) {
+    return { ok: false, error: 'Invalid or unsafe ticketedEvent fields.' };
+  }
+
+  const bookingNotes: string[] = [];
+  if (te.bookingNotes !== undefined) {
+    if (!Array.isArray(te.bookingNotes) || te.bookingNotes.length > 20) {
+      return { ok: false, error: 'ticketedEvent.bookingNotes must contain at most 20 strings.' };
+    }
+    for (const note of te.bookingNotes) {
+      if (!isStringWithin(note, 0, 500)) {
+        return { ok: false, error: 'Invalid entry in ticketedEvent.bookingNotes.' };
+      }
+      bookingNotes.push(note);
+    }
+  }
+
+  const categories: TicketCategory[] = [];
+  if (te.categories !== undefined) {
+    if (!Array.isArray(te.categories) || te.categories.length > 20) {
+      return { ok: false, error: 'ticketedEvent.categories must contain at most 20 entries.' };
+    }
+    for (const cat of te.categories) {
+      if (!isPlainObject(cat)) {
+        return { ok: false, error: 'Invalid ticket category object.' };
+      }
+      const unexpectedCat = findUnexpectedKey(cat, TICKET_CATEGORY_KEYS);
+      if (unexpectedCat) {
+        return { ok: false, error: `Unexpected field "${unexpectedCat}" in ticket category.` };
+      }
+      if (
+        !isStringWithin(cat.id, 1, 128) ||
+        !isStringWithin(cat.name, 1, 120) ||
+        !isStringWithin(cat.description, 0, 400) ||
+        !isFiniteNumberBetween(cat.priceInr, 0, 1_000_000) ||
+        !isFiniteNumberBetween(cat.availableQuantity, 0, 100_000) ||
+        !isFiniteNumberBetween(cat.maxPerOrder, 1, 100)
+      ) {
+        return { ok: false, error: 'Invalid ticket category field values.' };
+      }
+      categories.push({
+        id: cat.id,
+        name: cat.name,
+        description: cat.description,
+        priceInr: cat.priceInr,
+        availableQuantity: cat.availableQuantity,
+        maxPerOrder: cat.maxPerOrder,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    ticketedEvent: {
+      id: te.id,
+      title: te.title,
+      subtitle: typeof te.subtitle === 'string' ? te.subtitle : '',
+      ...(typeof te.associatedEventId === 'string'
+        ? { associatedEventId: te.associatedEventId.trim() }
+        : {}),
+      ...(typeof te.description === 'string' ? { description: te.description } : {}),
+      ...(typeof te.showStatus === 'string' ? { showStatus: te.showStatus as EventStatus } : {}),
+      date: typeof te.date === 'string' ? te.date : '',
+      doorsOpen: typeof te.doorsOpen === 'string' ? te.doorsOpen : '',
+      venueName: typeof te.venueName === 'string' ? te.venueName : '',
+      venueAddress: typeof te.venueAddress === 'string' ? te.venueAddress : '',
+      ageRestriction: typeof te.ageRestriction === 'string' ? te.ageRestriction : '',
+      posterImage: typeof te.posterImage === 'string' ? te.posterImage.trim() : '',
+      ...(typeof te.posterMediaId === 'string' ? { posterMediaId: te.posterMediaId } : {}),
+      bookingNotes,
+      categories,
+      ...(typeof te.isSamplePlaceholder === 'boolean'
+        ? { isSamplePlaceholder: te.isSamplePlaceholder }
+        : {}),
+    },
+  };
+}
+
+const SITE_CONTENT_PATCH_KEYS = new Set([
+  'homepageHero',
+  'aboutVisual',
+  'promotionalGraphics',
+  'homepageContent',
+  'aboutContent',
+  'siteSettings',
+]);
+
+export interface SiteContentPatch {
+  homepageHero?: CmsState['homepageHero'];
+  aboutVisual?: CmsState['aboutVisual'];
+  promotionalGraphics?: CmsPromoGraphic[];
+  homepageContent?: CmsHomepageContent;
+  aboutContent?: CmsAboutContent;
+  siteSettings?: CmsSiteSettings;
+}
+
+export function validateAndSanitizeSiteContentPatch(
+  rawPatch: unknown,
+  options: { allowLocalDevUrls: boolean }
+): { ok: true; patch: SiteContentPatch } | { ok: false; error: string } {
+  if (!isPlainObject(rawPatch)) {
+    return { ok: false, error: 'Invalid site content payload.' };
+  }
+  const unexpected = findUnexpectedKey(rawPatch, SITE_CONTENT_PATCH_KEYS);
+  if (unexpected) {
+    return { ok: false, error: `Unexpected field "${unexpected}" in site content payload.` };
+  }
+
+  const patch: SiteContentPatch = {};
+
+  if (rawPatch.homepageHero !== undefined) {
+    if (!isPlainObject(rawPatch.homepageHero)) {
+      return { ok: false, error: 'Invalid homepageHero object.' };
+    }
+    const unexpectedHero = findUnexpectedKey(rawPatch.homepageHero, HERO_KEYS);
+    if (unexpectedHero) {
+      return { ok: false, error: `Unexpected field "${unexpectedHero}" in homepageHero.` };
+    }
+    if (
+      !isStringWithin(rawPatch.homepageHero.mediaId, 0, 128) ||
+      !isSafeMediaImageUrl(rawPatch.homepageHero.imageUrl, true, options.allowLocalDevUrls) ||
+      !isStringWithin(rawPatch.homepageHero.alt, 0, 300)
+    ) {
+      return { ok: false, error: 'Invalid or unsafe homepageHero fields.' };
+    }
+    patch.homepageHero = {
+      mediaId: rawPatch.homepageHero.mediaId,
+      imageUrl: rawPatch.homepageHero.imageUrl.trim(),
+      alt: rawPatch.homepageHero.alt,
+    };
+  }
+
+  if (rawPatch.aboutVisual !== undefined) {
+    if (!isPlainObject(rawPatch.aboutVisual)) {
+      return { ok: false, error: 'Invalid aboutVisual object.' };
+    }
+    const unexpectedAbout = findUnexpectedKey(rawPatch.aboutVisual, ABOUT_KEYS);
+    if (unexpectedAbout) {
+      return { ok: false, error: `Unexpected field "${unexpectedAbout}" in aboutVisual.` };
+    }
+    if (
+      !isStringWithin(rawPatch.aboutVisual.mediaId, 0, 128) ||
+      !isSafeMediaImageUrl(rawPatch.aboutVisual.imageUrl, true, options.allowLocalDevUrls) ||
+      !isStringWithin(rawPatch.aboutVisual.alt, 0, 300) ||
+      !isStringWithin(rawPatch.aboutVisual.caption, 0, 300)
+    ) {
+      return { ok: false, error: 'Invalid or unsafe aboutVisual fields.' };
+    }
+    patch.aboutVisual = {
+      mediaId: rawPatch.aboutVisual.mediaId,
+      imageUrl: rawPatch.aboutVisual.imageUrl.trim(),
+      alt: rawPatch.aboutVisual.alt,
+      caption: rawPatch.aboutVisual.caption,
+    };
+  }
+
+  if (rawPatch.promotionalGraphics !== undefined) {
+    if (!Array.isArray(rawPatch.promotionalGraphics) || rawPatch.promotionalGraphics.length > 20) {
+      return { ok: false, error: 'promotionalGraphics must be an array of at most 20 items.' };
+    }
+    const promos: CmsPromoGraphic[] = [];
+    for (let i = 0; i < rawPatch.promotionalGraphics.length; i += 1) {
+      const promo = rawPatch.promotionalGraphics[i];
+      if (!isPlainObject(promo)) {
+        return { ok: false, error: `promotionalGraphics[${i}] must be an object.` };
+      }
+      const unexpectedPromo = findUnexpectedKey(promo, PROMO_KEYS);
+      if (unexpectedPromo) {
+        return {
+          ok: false,
+          error: `Unexpected field "${unexpectedPromo}" in promotionalGraphics[${i}].`,
+        };
+      }
+      if (
+        typeof promo.id !== 'string' ||
+        !DOC_ID_RE.test(promo.id) ||
+        !isStringWithin(promo.title, 0, 180) ||
+        !isStringWithin(promo.subtitle, 0, 300) ||
+        !isStringWithin(promo.mediaId, 0, 128) ||
+        !isSafeMediaImageUrl(promo.imageUrl, true, options.allowLocalDevUrls) ||
+        !isSafeNavPathOrHttps(promo.linkPath)
+      ) {
+        return { ok: false, error: `Invalid or unsafe fields in promotionalGraphics[${i}].` };
+      }
+      promos.push({
+        id: promo.id,
+        title: promo.title,
+        subtitle: promo.subtitle,
+        mediaId: promo.mediaId,
+        imageUrl: promo.imageUrl.trim(),
+        linkPath: promo.linkPath,
+      });
+    }
+    patch.promotionalGraphics = promos;
+  }
+
+  if (rawPatch.homepageContent !== undefined) {
+    if (!isPlainObject(rawPatch.homepageContent)) {
+      return { ok: false, error: 'homepageContent must be an object.' };
+    }
+    const unexpectedHc = findUnexpectedKey(rawPatch.homepageContent, HOMEPAGE_CONTENT_KEYS);
+    if (unexpectedHc) {
+      return { ok: false, error: `Unexpected field "${unexpectedHc}" in homepageContent.` };
+    }
+    const hc = rawPatch.homepageContent;
+    if (
+      (hc.kicker !== undefined && !isStringWithin(hc.kicker, 0, 120)) ||
+      (hc.headline !== undefined && !isStringWithin(hc.headline, 0, 160)) ||
+      (hc.subtitle !== undefined && !isStringWithin(hc.subtitle, 0, 400)) ||
+      (hc.primaryCtaLabel !== undefined && !isStringWithin(hc.primaryCtaLabel, 0, 60)) ||
+      (hc.secondaryCtaLabel !== undefined && !isStringWithin(hc.secondaryCtaLabel, 0, 60)) ||
+      (hc.aboutHeading !== undefined && !isStringWithin(hc.aboutHeading, 0, 120)) ||
+      (hc.aboutLead !== undefined && !isStringWithin(hc.aboutLead, 0, 500)) ||
+      (hc.aboutBody !== undefined && !isStringWithin(hc.aboutBody, 0, 800)) ||
+      (hc.demoHeading !== undefined && !isStringWithin(hc.demoHeading, 0, 120)) ||
+      (hc.demoBody !== undefined && !isStringWithin(hc.demoBody, 0, 400))
+    ) {
+      return { ok: false, error: 'Invalid field values in homepageContent.' };
+    }
+    patch.homepageContent = {
+      ...(typeof hc.kicker === 'string' ? { kicker: hc.kicker } : {}),
+      ...(typeof hc.headline === 'string' ? { headline: hc.headline } : {}),
+      ...(typeof hc.subtitle === 'string' ? { subtitle: hc.subtitle } : {}),
+      ...(typeof hc.primaryCtaLabel === 'string' ? { primaryCtaLabel: hc.primaryCtaLabel } : {}),
+      ...(typeof hc.secondaryCtaLabel === 'string'
+        ? { secondaryCtaLabel: hc.secondaryCtaLabel }
+        : {}),
+      ...(typeof hc.aboutHeading === 'string' ? { aboutHeading: hc.aboutHeading } : {}),
+      ...(typeof hc.aboutLead === 'string' ? { aboutLead: hc.aboutLead } : {}),
+      ...(typeof hc.aboutBody === 'string' ? { aboutBody: hc.aboutBody } : {}),
+      ...(typeof hc.demoHeading === 'string' ? { demoHeading: hc.demoHeading } : {}),
+      ...(typeof hc.demoBody === 'string' ? { demoBody: hc.demoBody } : {}),
+    };
+  }
+
+  if (rawPatch.aboutContent !== undefined) {
+    if (!isPlainObject(rawPatch.aboutContent)) {
+      return { ok: false, error: 'aboutContent must be an object.' };
+    }
+    const unexpectedAc = findUnexpectedKey(rawPatch.aboutContent, ABOUT_CONTENT_KEYS);
+    if (unexpectedAc) {
+      return { ok: false, error: `Unexpected field "${unexpectedAc}" in aboutContent.` };
+    }
+    const ac = rawPatch.aboutContent;
+    if (
+      (ac.headline !== undefined && !isStringWithin(ac.headline, 0, 160)) ||
+      (ac.description !== undefined && !isStringWithin(ac.description, 0, 400)) ||
+      (ac.leadParagraph !== undefined && !isStringWithin(ac.leadParagraph, 0, 800)) ||
+      (ac.bodyParagraph !== undefined && !isStringWithin(ac.bodyParagraph, 0, 1200))
+    ) {
+      return { ok: false, error: 'Invalid field values in aboutContent.' };
+    }
+    let pillars: CmsAboutPillar[] | undefined;
+    if (ac.pillars !== undefined) {
+      if (!Array.isArray(ac.pillars) || ac.pillars.length > 8) {
+        return { ok: false, error: 'aboutContent.pillars must have at most 8 entries.' };
+      }
+      pillars = [];
+      for (const p of ac.pillars) {
+        if (!isPlainObject(p)) {
+          return { ok: false, error: 'Invalid entry in aboutContent.pillars.' };
+        }
+        const unexpectedPillar = findUnexpectedKey(p, ABOUT_PILLAR_KEYS);
+        if (unexpectedPillar) {
+          return {
+            ok: false,
+            error: `Unexpected field "${unexpectedPillar}" in aboutContent.pillars.`,
+          };
+        }
+        if (
+          !isStringWithin(p.index, 1, 16) ||
+          !isStringWithin(p.title, 1, 120) ||
+          !isStringWithin(p.body, 1, 400)
+        ) {
+          return { ok: false, error: 'Invalid pillar fields in aboutContent.pillars.' };
+        }
+        pillars.push({ index: p.index, title: p.title, body: p.body });
+      }
+    }
+    patch.aboutContent = {
+      ...(typeof ac.headline === 'string' ? { headline: ac.headline } : {}),
+      ...(typeof ac.description === 'string' ? { description: ac.description } : {}),
+      ...(typeof ac.leadParagraph === 'string' ? { leadParagraph: ac.leadParagraph } : {}),
+      ...(typeof ac.bodyParagraph === 'string' ? { bodyParagraph: ac.bodyParagraph } : {}),
+      ...(pillars !== undefined ? { pillars } : {}),
+    };
+  }
+
+  if (rawPatch.siteSettings !== undefined) {
+    if (!isPlainObject(rawPatch.siteSettings)) {
+      return { ok: false, error: 'siteSettings must be an object.' };
+    }
+    const unexpectedSs = findUnexpectedKey(rawPatch.siteSettings, SITE_SETTINGS_KEYS);
+    if (unexpectedSs) {
+      return { ok: false, error: `Unexpected field "${unexpectedSs}" in siteSettings.` };
+    }
+    const ss = rawPatch.siteSettings;
+    if (
+      (ss.brandName !== undefined && !isStringWithin(ss.brandName, 0, 80)) ||
+      (ss.tagline !== undefined && !isStringWithin(ss.tagline, 0, 300)) ||
+      (ss.location !== undefined && !isStringWithin(ss.location, 0, 160)) ||
+      (ss.contactEmail !== undefined &&
+        (typeof ss.contactEmail !== 'string' ||
+          ss.contactEmail.length > 160 ||
+          (ss.contactEmail !== '' && !/^[^\s@]+@[^\s@]+$/.test(ss.contactEmail)))) ||
+      (ss.instagramUrl !== undefined &&
+        (typeof ss.instagramUrl !== 'string' ||
+          (ss.instagramUrl !== '' && !isStrictHttpsUrl(ss.instagramUrl)))) ||
+      (ss.youtubeUrl !== undefined &&
+        (typeof ss.youtubeUrl !== 'string' ||
+          (ss.youtubeUrl !== '' && !isStrictHttpsUrl(ss.youtubeUrl)))) ||
+      (ss.spotifyUrl !== undefined &&
+        (typeof ss.spotifyUrl !== 'string' ||
+          (ss.spotifyUrl !== '' && !isStrictHttpsUrl(ss.spotifyUrl))))
+    ) {
+      return { ok: false, error: 'Invalid or unsafe field values in siteSettings.' };
+    }
+    patch.siteSettings = {
+      ...(typeof ss.brandName === 'string' ? { brandName: ss.brandName } : {}),
+      ...(typeof ss.tagline === 'string' ? { tagline: ss.tagline } : {}),
+      ...(typeof ss.location === 'string' ? { location: ss.location } : {}),
+      ...(typeof ss.contactEmail === 'string' ? { contactEmail: ss.contactEmail.trim() } : {}),
+      ...(typeof ss.instagramUrl === 'string' ? { instagramUrl: ss.instagramUrl.trim() } : {}),
+      ...(typeof ss.youtubeUrl === 'string' ? { youtubeUrl: ss.youtubeUrl.trim() } : {}),
+      ...(typeof ss.spotifyUrl === 'string' ? { spotifyUrl: ss.spotifyUrl.trim() } : {}),
+    };
+  }
+
+  return { ok: true, patch };
 }

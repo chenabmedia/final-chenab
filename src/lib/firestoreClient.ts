@@ -22,6 +22,7 @@ import type {
   CmsEvent,
   CmsRelease,
   CmsState,
+  CmsTicketedEvent,
   DemoReviewStatus,
   DemoSubmissionEntry,
   MediaItem,
@@ -378,15 +379,39 @@ export async function fetchAdminWorkspaceClient(): Promise<{
     }
 
     const allReleases = releasesSnap.docs
-      .map((d) => ({ ...(d.data() as unknown as CmsRelease), id: d.id }))
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          ...(data as unknown as CmsRelease),
+          id: d.id,
+          ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+          ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+        };
+      })
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
     const allArtists = artistsSnap.docs
-      .map((d) => ({ ...(d.data() as unknown as CmsArtist), id: d.id }))
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          ...(data as unknown as CmsArtist),
+          id: d.id,
+          ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+          ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+        };
+      })
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
     const allEvents = eventsSnap.docs
-      .map((d) => ({ ...(d.data() as unknown as CmsEvent), id: d.id }))
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          ...(data as unknown as CmsEvent),
+          id: d.id,
+          ...(data.createdAt !== undefined ? { createdAt: serializeTimestamp(data.createdAt) } : {}),
+          ...(data.updatedAt !== undefined ? { updatedAt: serializeTimestamp(data.updatedAt) } : {}),
+        };
+      })
       .sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
 
     const buildSite = (
@@ -564,11 +589,14 @@ export async function saveCmsClient(params: {
       batch.set(
         doc(firestore, 'releases', release.id),
         stripUndefined({
+          ...(prev ?? {}),
           id: release.id,
           catalogNumber: release.catalogNumber,
           title: release.title,
           artistName: release.artistName,
           artistSlug: release.artistSlug,
+          featuredArtists: release.featuredArtists,
+          featuredArtistSlugs: release.featuredArtistSlugs,
           releaseType: release.releaseType,
           releaseDate: release.releaseDate,
           streamingUrl: release.streamingUrl,
@@ -599,6 +627,7 @@ export async function saveCmsClient(params: {
       batch.set(
         doc(firestore, 'artists', artist.id),
         stripUndefined({
+          ...(prev ?? {}),
           id: artist.id,
           slug: artist.slug,
           name: artist.name,
@@ -629,6 +658,7 @@ export async function saveCmsClient(params: {
       batch.set(
         doc(firestore, 'events', ev.id),
         stripUndefined({
+          ...(prev ?? {}),
           id: ev.id,
           slug: ev.slug,
           title: ev.title,
@@ -684,7 +714,7 @@ export async function saveCmsEntityClient(params: {
   sortOrder?: number;
   mode: 'draft' | 'publish';
   actor: ClientAdminActor;
-}): Promise<{ publishStatus: PublishStatus }> {
+}): Promise<{ publishStatus: PublishStatus; entity: CmsRelease | CmsArtist | CmsEvent }> {
   const { entityType, entity, mode, actor } = params;
   if (mode === 'publish' && actor.role === 'editor') {
     throw new Error('Editors are not permitted to publish live CMS content.');
@@ -738,15 +768,18 @@ export async function saveCmsEntityClient(params: {
             ? prev.sortOrder
             : 0;
 
-    let payload: Record<string, unknown>;
+    let mergedBase: Record<string, unknown>;
     if (entityType === 'releases') {
       const release = entity as CmsRelease;
-      payload = stripUndefined({
+      mergedBase = stripUndefined({
+        ...(prev ?? {}),
         id: release.id,
         catalogNumber: release.catalogNumber,
         title: release.title,
         artistName: release.artistName,
         artistSlug: release.artistSlug,
+        featuredArtists: release.featuredArtists,
+        featuredArtistSlugs: release.featuredArtistSlugs,
         releaseType: release.releaseType,
         releaseDate: release.releaseDate,
         streamingUrl: release.streamingUrl,
@@ -761,12 +794,11 @@ export async function saveCmsEntityClient(params: {
         sortOrder: resolvedSortOrder,
         isSamplePlaceholder: release.isSamplePlaceholder,
         updatedBy: actor.email,
-        createdAt: prev?.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     } else if (entityType === 'artists') {
       const artist = entity as CmsArtist;
-      payload = stripUndefined({
+      mergedBase = stripUndefined({
+        ...(prev ?? {}),
         id: artist.id,
         slug: artist.slug,
         name: artist.name,
@@ -781,12 +813,11 @@ export async function saveCmsEntityClient(params: {
         sortOrder: resolvedSortOrder,
         isSamplePlaceholder: artist.isSamplePlaceholder,
         updatedBy: actor.email,
-        createdAt: prev?.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     } else {
       const ev = entity as CmsEvent;
-      payload = stripUndefined({
+      mergedBase = stripUndefined({
+        ...(prev ?? {}),
         id: ev.id,
         slug: ev.slug,
         title: ev.title,
@@ -804,13 +835,15 @@ export async function saveCmsEntityClient(params: {
         sortOrder: resolvedSortOrder,
         isSamplePlaceholder: ev.isSamplePlaceholder,
         updatedBy: actor.email,
-        createdAt: prev?.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     }
 
     const batch = writeBatch(firestore);
-    batch.set(ref, payload);
+    batch.set(ref, {
+      ...mergedBase,
+      createdAt: prev?.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
     const singular = entityType.slice(0, -1);
     const actionVerb =
@@ -840,9 +873,191 @@ export async function saveCmsEntityClient(params: {
     );
 
     await batch.commit();
-    return { publishStatus: nextPublishStatus };
+    const nowIso = new Date().toISOString();
+    return {
+      publishStatus: nextPublishStatus,
+      entity: stripUndefined({
+        ...mergedBase,
+        createdAt: prev?.createdAt !== undefined ? serializeTimestamp(prev.createdAt) : nowIso,
+        updatedAt: nowIso,
+      }) as unknown as CmsRelease | CmsArtist | CmsEvent,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, targetPath);
+  }
+}
+
+export async function saveTicketedShowClient(params: {
+  ticketedEvent: CmsTicketedEvent;
+  mode: 'draft' | 'publish';
+  actor: ClientAdminActor;
+}): Promise<{ publishStatus: 'draft' | 'published'; ticketedEvent: CmsTicketedEvent }> {
+  const { ticketedEvent, mode, actor } = params;
+  if (mode === 'publish' && actor.role === 'editor') {
+    throw new Error('Editors are not permitted to publish live show details.');
+  }
+  const firestore = requireDb(
+    OperationType.WRITE,
+    `sitePages/${mode === 'publish' ? 'published' : 'draft'}`
+  );
+  try {
+    const draftRef = doc(firestore, 'sitePages', 'draft');
+    const publishedRef = doc(firestore, 'sitePages', 'published');
+    const [draftSnap, publishedSnap] = await Promise.all([
+      getDoc(draftRef),
+      getDoc(publishedRef),
+    ]);
+    const draftPrev = draftSnap.exists() ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists()
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+    const prevShow =
+      mode === 'publish' && publishedPrev.ticketedEvent && typeof publishedPrev.ticketedEvent === 'object'
+        ? (publishedPrev.ticketedEvent as Record<string, unknown>)
+        : draftPrev.ticketedEvent && typeof draftPrev.ticketedEvent === 'object'
+          ? (draftPrev.ticketedEvent as Record<string, unknown>)
+          : {};
+    const mergedShow = stripUndefined({
+      ...prevShow,
+      ...ticketedEvent,
+    }) as unknown as CmsTicketedEvent;
+
+    const batch = writeBatch(firestore);
+    batch.set(
+      draftRef,
+      {
+        ...draftPrev,
+        publishStatus: draftPrev.publishStatus === 'published' ? 'published' : 'draft',
+        ticketedEvent: mergedShow,
+        updatedBy: actor.email,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (mode === 'publish') {
+      batch.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          publishStatus: 'published',
+          ticketedEvent: mergedShow,
+          updatedBy: actor.email,
+          updatedAt: serverTimestamp(),
+          publishedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    const label = mergedShow.title || mergedShow.id || 'Ticketed Show';
+    batch.set(
+      doc(firestore, 'auditLogs', generateClientAuditLogId()),
+      buildClientAuditLogPayload({
+        action: mode === 'publish' ? 'show.publish' : 'show.save_draft',
+        resourceType: 'sitePages',
+        resourceId: mode === 'publish' ? 'published' : 'draft',
+        actor,
+        summary:
+          mode === 'publish' ? `Published show "${label}"` : `Saved show draft "${label}"`,
+      })
+    );
+    await batch.commit();
+    return {
+      publishStatus: mode === 'publish' ? 'published' : 'draft',
+      ticketedEvent: mergedShow,
+    };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `sitePages/${mode === 'publish' ? 'published' : 'draft'}`
+    );
+  }
+}
+
+export async function saveSiteContentClient(params: {
+  patch: Partial<
+    Pick<
+      CmsState,
+      | 'homepageHero'
+      | 'aboutVisual'
+      | 'promotionalGraphics'
+      | 'homepageContent'
+      | 'aboutContent'
+      | 'siteSettings'
+    >
+  >;
+  mode: 'draft' | 'publish';
+  actor: ClientAdminActor;
+}): Promise<{ publishStatus: 'draft' | 'published' }> {
+  const { patch, mode, actor } = params;
+  if (mode === 'publish' && actor.role === 'editor') {
+    throw new Error('Editors are not permitted to publish live website content.');
+  }
+  const firestore = requireDb(
+    OperationType.WRITE,
+    `sitePages/${mode === 'publish' ? 'published' : 'draft'}`
+  );
+  try {
+    const cleanedPatch = stripUndefined({ ...patch }) as Record<string, unknown>;
+    const draftRef = doc(firestore, 'sitePages', 'draft');
+    const publishedRef = doc(firestore, 'sitePages', 'published');
+    const [draftSnap, publishedSnap] = await Promise.all([
+      getDoc(draftRef),
+      getDoc(publishedRef),
+    ]);
+    const draftPrev = draftSnap.exists() ? (draftSnap.data() as Record<string, unknown>) : {};
+    const publishedPrev = publishedSnap.exists()
+      ? (publishedSnap.data() as Record<string, unknown>)
+      : {};
+
+    const batch = writeBatch(firestore);
+    batch.set(
+      draftRef,
+      {
+        ...draftPrev,
+        ...cleanedPatch,
+        publishStatus: draftPrev.publishStatus === 'published' ? 'published' : 'draft',
+        updatedBy: actor.email,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (mode === 'publish') {
+      batch.set(
+        publishedRef,
+        {
+          ...publishedPrev,
+          ...cleanedPatch,
+          publishStatus: 'published',
+          updatedBy: actor.email,
+          updatedAt: serverTimestamp(),
+          publishedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    const fieldsLabel = Object.keys(cleanedPatch).join(', ') || 'none';
+    batch.set(
+      doc(firestore, 'auditLogs', generateClientAuditLogId()),
+      buildClientAuditLogPayload({
+        action: mode === 'publish' ? 'site_content.publish' : 'site_content.save_draft',
+        resourceType: 'sitePages',
+        resourceId: mode === 'publish' ? 'published' : 'draft',
+        actor,
+        summary:
+          mode === 'publish'
+            ? `Updated live website content (${fieldsLabel})`
+            : `Saved website content draft (${fieldsLabel})`,
+      })
+    );
+    await batch.commit();
+    return { publishStatus: mode === 'publish' ? 'published' : 'draft' };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `sitePages/${mode === 'publish' ? 'published' : 'draft'}`
+    );
   }
 }
 

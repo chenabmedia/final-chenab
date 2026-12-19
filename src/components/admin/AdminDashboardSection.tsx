@@ -143,47 +143,48 @@ export function AdminDashboardSection({
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col gap-4 border-b border-[#222222] pb-6 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-4 border-b border-[#1E1E1E] pb-6 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="font-mono text-[11px] tracking-[0.18em] text-[#888888] uppercase">
-            CHENAB Media Operations · {actor.role}
+          <p className="font-mono text-[11px] tracking-[0.16em] text-[#777777] uppercase">
+            {actor.role.replace('_', ' ')}
           </p>
-          <h1 className="mt-2 font-display text-3xl font-medium text-[#F5F5F5]">Dashboard</h1>
-          <p className="mt-2 text-sm text-[#999999]">
-            Overview across Cloud Firestore drafts, live published catalog, submissions, media,
-            ticketing, and operations.
+          <h1 className="mt-1.5 font-display text-3xl font-medium tracking-tight text-[#F5F5F5]">
+            Overview
+          </h1>
+          <p className="mt-1.5 text-sm text-[#888888]">
+            Manage releases, artists, events, shows, media, submissions, and tickets.
           </p>
         </div>
 
         <button
           type="button"
           onClick={() => onNavigate('cms')}
-          className="inline-flex min-h-[42px] shrink-0 items-center gap-2 border border-[#2E2E2E] px-4 py-2 text-xs font-medium tracking-[0.12em] text-[#F5F5F5] uppercase hover:border-[#F5F5F5]"
+          className="inline-flex min-h-[42px] shrink-0 items-center gap-2 rounded-lg border border-[#2C2C2C] px-4 py-2 text-xs font-medium tracking-[0.1em] text-[#F5F5F5] uppercase transition-colors hover:border-[#F5F5F5]"
         >
-          <span>Edit Website CMS</span>
+          <span>Website Content</span>
           <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
 
-      {/* Live Snapshot Summary */}
-      <div className="border border-[#242424] bg-[#0D0D0D] p-5">
+      {/* Live Sync Summary */}
+      <div className="rounded-xl border border-[#222222] bg-[#0D0D0D] p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <p className="font-mono text-[10px] tracking-[0.16em] text-[#888888] uppercase">
-              Publication State
+            <p className="font-mono text-[10px] tracking-[0.16em] text-[#777777] uppercase">
+              Sync Status
             </p>
             <p className="mt-1 text-sm text-[#F5F5F5]">
               {!publishedCms
-                ? 'No live snapshot published yet.'
+                ? 'Ready to publish your first item.'
                 : hasUnpublishedChanges
-                  ? 'Draft has unpublished edits queued behind the current live site.'
-                  : 'Live website matches your latest saved draft.'}
+                  ? 'Live catalogue synced. Existing drafts remain private.'
+                  : 'Connected and synced with Cloud Firestore.'}
             </p>
           </div>
-          <div className="font-mono text-[11px] text-[#999999]">
+          <div className="font-mono text-[11px] text-[#888888]">
             {publishedCms?.publishedAt
-              ? `Published ${new Date(publishedCms.publishedAt).toLocaleString('en-IN')}`
-              : 'Draft mode'}
+              ? `Updated ${new Date(publishedCms.publishedAt).toLocaleString('en-IN')}`
+              : 'Live'}
           </div>
         </div>
       </div>
@@ -197,25 +198,25 @@ export function AdminDashboardSection({
               key={card.label}
               type="button"
               onClick={() => onNavigate(card.tab)}
-              className="group flex flex-col justify-between border border-[#222222] bg-[#0D0D0D] p-5 text-left transition-colors hover:border-[#F5F5F5]"
+              className="group flex flex-col justify-between rounded-xl border border-[#202020] bg-[#0D0D0D] p-5 text-left transition-colors hover:border-[#444444]"
             >
               <div className="flex items-center justify-between">
                 <span className="font-mono text-[10px] tracking-[0.14em] text-[#888888] uppercase">
                   {card.label}
                 </span>
-                <Icon className="h-4 w-4 text-[#777777] group-hover:text-[#F5F5F5]" aria-hidden="true" />
+                <Icon className="h-4 w-4 text-[#666666] group-hover:text-[#F5F5F5]" aria-hidden="true" />
               </div>
               <p className="mt-4 font-display text-3xl font-medium tabular-nums text-[#F5F5F5]">
                 {card.value}
               </p>
-              <p className="mt-2 font-mono text-[11px] text-[#888888]">{card.detail}</p>
+              <p className="mt-2 font-mono text-[11px] text-[#777777]">{card.detail}</p>
             </button>
           );
         })}
       </div>
 
       {actor.role === 'super_admin' || actor.role === 'admin' ? (
-        <div className="border border-[#222222] bg-[#0D0D0D]">
+        <div className="rounded-xl border border-[#202020] bg-[#0D0D0D] overflow-hidden">
           <div className="flex items-center justify-between border-b border-[#1E1E1E] px-5 py-4">
             <h2 className="font-display text-lg font-medium text-[#F5F5F5]">Recent Audit Activity</h2>
             <button

@@ -151,6 +151,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'catalogNumber', 'title', 'artistName', 'artistSlug',
+          'featuredArtists', 'featuredArtistSlugs',
           'releaseType', 'releaseDate', 'streamingUrl', 'streamingLabel',
           'coverImage', 'coverMediaId', 'artworkPlate', 'notes', 'credits', 'tracks',
           'publishStatus', 'sortOrder', 'isSamplePlaceholder',
@@ -161,6 +162,8 @@ service cloud.firestore {
         isReqString(data, 'title', 1, 160) &&
         isReqString(data, 'artistName', 1, 120) &&
         isReqString(data, 'artistSlug', 1, 128) &&
+        (!('featuredArtists' in data) || (data.featuredArtists is list && data.featuredArtists.size() <= 20)) &&
+        (!('featuredArtistSlugs' in data) || (data.featuredArtistSlugs is list && data.featuredArtistSlugs.size() <= 20)) &&
         data.releaseType in ['Single', 'EP', 'Album'] &&
         isReqString(data, 'releaseDate', 1, 40) &&
         isSafeHttpsUrl(data.streamingUrl) &&
@@ -253,7 +256,8 @@ service cloud.firestore {
     function isValidTicketedEvent(te) {
       return te is map &&
         te.keys().hasOnly([
-          'id', 'title', 'subtitle', 'date', 'doorsOpen',
+          'id', 'title', 'subtitle', 'associatedEventId', 'description', 'showStatus',
+          'date', 'doorsOpen',
           'venueName', 'venueAddress', 'ageRestriction',
           'posterImage', 'posterMediaId', 'bookingNotes',
           'categories', 'isSamplePlaceholder'
@@ -261,6 +265,9 @@ service cloud.firestore {
         isOptString(te, 'id', 128) &&
         isOptString(te, 'title', 180) &&
         isOptString(te, 'subtitle', 300) &&
+        isOptString(te, 'associatedEventId', 128) &&
+        isOptString(te, 'description', 2000) &&
+        (!('showStatus' in te) || te.showStatus in ['Announced', 'Tickets Pending', 'Tickets Live', 'Archive']) &&
         isOptString(te, 'date', 100) &&
         isOptString(te, 'doorsOpen', 100) &&
         isOptString(te, 'venueName', 180) &&
@@ -509,6 +516,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'catalogNumber', 'title', 'artistName', 'artistSlug',
+          'featuredArtists', 'featuredArtistSlugs',
           'releaseType', 'releaseDate', 'streamingUrl', 'streamingLabel',
           'coverImage', 'coverMediaId', 'artworkPlate', 'notes', 'credits', 'tracks',
           'publishStatus', 'sortOrder', 'isSamplePlaceholder', 'updatedBy', 'updatedAt'

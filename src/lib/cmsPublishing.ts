@@ -18,14 +18,18 @@ export interface EntityPublishActionConfig {
 
 /**
  * Computes the exact submit mode, requested status, and button/helper copy
- * for Artist, Release, and Event forms based on selected publishStatus and RBAC.
+ * for Artist, Release, and Event forms following the simplified CHENAB CMS workflow:
+ * - New items: "Publish" (published)
+ * - Existing published items: "Save Changes" (published)
+ * - Existing draft/archived items: "Save Changes" (preserves draft/archived status)
  */
 export function getEntityPublishActionConfig(params: {
   entityKind: CmsEntityKind;
   selectedStatus?: PublishStatus;
+  isNew: boolean;
   canManageLifecycle: boolean;
 }): EntityPublishActionConfig {
-  const status: PublishStatus = params.selectedStatus ?? 'draft';
+  const currentStatus: PublishStatus = params.selectedStatus ?? 'draft';
   const entityTitle =
     params.entityKind === 'artist'
       ? 'Artist'
@@ -37,39 +41,48 @@ export function getEntityPublishActionConfig(params: {
     return {
       mode: 'draft',
       effectiveRequestedStatus: 'draft',
-      idleLabel: 'Save to Draft',
-      savingLabel: 'Saving Draft...',
-      helperText:
-        'Saves to Firestore draft. Admin or Super Admin role is required to publish live.',
+      idleLabel: 'Save Changes',
+      savingLabel: 'Saving...',
+      helperText: 'Saves updates locally. Admin or Super Admin role is required to publish live.',
     };
   }
 
-  if (status === 'published') {
+  if (params.isNew) {
     return {
       mode: 'publish',
       effectiveRequestedStatus: 'published',
-      idleLabel: `Publish ${entityTitle}`,
+      idleLabel: 'Publish',
       savingLabel: 'Publishing...',
-      helperText: `Publishes this ${entityTitle.toLowerCase()} live to the public CHENAB catalogue.`,
+      helperText: `Publishes this new ${entityTitle.toLowerCase()} live to the CHENAB catalogue.`,
     };
   }
 
-  if (status === 'archived') {
+  if (currentStatus === 'published') {
+    return {
+      mode: 'publish',
+      effectiveRequestedStatus: 'published',
+      idleLabel: 'Save Changes',
+      savingLabel: 'Saving Changes...',
+      helperText: `Updates this published ${entityTitle.toLowerCase()} live on the public website.`,
+    };
+  }
+
+  if (currentStatus === 'archived') {
     return {
       mode: 'draft',
       effectiveRequestedStatus: 'archived',
-      idleLabel: 'Save as Archived',
-      savingLabel: 'Archiving...',
-      helperText: `Archives this ${entityTitle.toLowerCase()} (kept out of public pages).`,
+      idleLabel: 'Save Changes',
+      savingLabel: 'Saving Changes...',
+      helperText: `Updates this archived ${entityTitle.toLowerCase()} (remains kept out of public pages).`,
     };
   }
 
   return {
     mode: 'draft',
     effectiveRequestedStatus: 'draft',
-    idleLabel: 'Save to Draft',
-    savingLabel: 'Saving Draft...',
-    helperText: `Saves privately to Drafts (hidden from the public website).`,
+    idleLabel: 'Save Changes',
+    savingLabel: 'Saving Changes...',
+    helperText: `Updates this draft ${entityTitle.toLowerCase()} (remains private).`,
   };
 }
 
@@ -90,5 +103,46 @@ export function upsertEntityInCmsState<K extends 'artists' | 'releases' | 'event
     [collectionKey]: nextList,
     updatedBy: actorEmail,
     updatedAt: new Date().toISOString(),
+  };
+}
+
+export function slugifyEntityLabel(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+export function resolveReleaseArtistSlug(
+  artistName: string,
+  artists: Array<Pick<CmsArtist, 'name' | 'slug'>>
+): string {
+  const normalized = artistName.trim().toLowerCase();
+  if (!normalized) return '';
+  const match = artists.find((a) => a.name.trim().toLowerCase() === normalized);
+  if (match?.slug?.trim()) return match.slug.trim();
+  return slugifyEntityLabel(artistName);
+}
+
+export function resolveFeaturedArtistEntry(
+  rawName: string,
+  artists: Array<Pick<CmsArtist, 'name' | 'slug'>>
+): { name: string; slug: string } | null {
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.toLowerCase();
+  const match = artists.find(
+    (a) => a.name.trim().toLowerCase() === normalized || a.slug.trim().toLowerCase() === normalized
+  );
+  if (match) {
+    return {
+      name: match.name.trim(),
+      slug: match.slug.trim() || slugifyEntityLabel(match.name),
+    };
+  }
+  return {
+    name: trimmed,
+    slug: slugifyEntityLabel(trimmed),
   };
 }

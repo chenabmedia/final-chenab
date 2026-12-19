@@ -191,67 +191,53 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-test('getEntityPublishActionConfig reflects selected status and RBAC accurately for artists, releases, and events', () => {
-  // Admin selecting Published -> Publish <Entity> with mode='publish'
+test('getEntityPublishActionConfig reflects simplified CHENAB CMS workflow accurately', () => {
+  // New item -> Publish with mode='publish'
   assert.deepEqual(
     getEntityPublishActionConfig({
       entityKind: 'artist',
-      selectedStatus: 'published',
+      isNew: true,
       canManageLifecycle: true,
     }),
     {
       mode: 'publish',
       effectiveRequestedStatus: 'published',
-      idleLabel: 'Publish Artist',
+      idleLabel: 'Publish',
       savingLabel: 'Publishing...',
-      helperText: 'Publishes this artist live to the public CHENAB catalogue.',
+      helperText: 'Publishes this new artist live to the CHENAB catalogue.',
     }
   );
+
+  // Existing published item -> Save Changes with mode='publish'
   assert.equal(
     getEntityPublishActionConfig({
       entityKind: 'release',
       selectedStatus: 'published',
+      isNew: false,
       canManageLifecycle: true,
     }).idleLabel,
-    'Publish Release'
-  );
-  assert.equal(
-    getEntityPublishActionConfig({
-      entityKind: 'event',
-      selectedStatus: 'published',
-      canManageLifecycle: true,
-    }).idleLabel,
-    'Publish Event'
+    'Save Changes'
   );
 
-  // Admin selecting Draft -> Save to Draft with mode='draft'
+  // Existing draft item -> Save Changes with mode='draft'
   const draftCfg = getEntityPublishActionConfig({
     entityKind: 'release',
     selectedStatus: 'draft',
+    isNew: false,
     canManageLifecycle: true,
   });
   assert.equal(draftCfg.mode, 'draft');
-  assert.equal(draftCfg.idleLabel, 'Save to Draft');
+  assert.equal(draftCfg.idleLabel, 'Save Changes');
 
-  // Admin selecting Archived -> Save as Archived with mode='draft'
-  const archiveCfg = getEntityPublishActionConfig({
-    entityKind: 'artist',
-    selectedStatus: 'archived',
-    canManageLifecycle: true,
-  });
-  assert.equal(archiveCfg.mode, 'draft');
-  assert.equal(archiveCfg.effectiveRequestedStatus, 'archived');
-  assert.equal(archiveCfg.idleLabel, 'Save as Archived');
-
-  // Editor is always locked to draft mode and 'Save to Draft'
+  // Editor role -> Save Changes / Save
   const editorCfg = getEntityPublishActionConfig({
     entityKind: 'artist',
     selectedStatus: 'published',
+    isNew: false,
     canManageLifecycle: false,
   });
   assert.equal(editorCfg.mode, 'draft');
-  assert.equal(editorCfg.effectiveRequestedStatus, 'draft');
-  assert.equal(editorCfg.idleLabel, 'Save to Draft');
+  assert.equal(editorCfg.idleLabel, 'Save Changes');
 });
 
 test('upsertEntityInCmsState adds new records and updates existing records cleanly', () => {
@@ -581,7 +567,7 @@ test('Artist, Release, and Event admin managers submit via saveCmsEntityRecord (
 
   const adminApiSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/adminApi.ts'), 'utf8');
   assert.ok(
-    adminApiSrc.includes("`/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(params.entity.id)}`")
+    adminApiSrc.includes('`/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(sanitizedEntity.id)}`')
   );
 
   for (const [file, entityType] of [

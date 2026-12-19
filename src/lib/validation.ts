@@ -108,6 +108,8 @@ export function filterReleases(
     return (
       release.title.toLowerCase().includes(normalizedQuery) ||
       release.artistName.toLowerCase().includes(normalizedQuery) ||
+      (release.featuredArtists?.some((name) => name.toLowerCase().includes(normalizedQuery)) ??
+        false) ||
       release.catalogNumber.toLowerCase().includes(normalizedQuery) ||
       release.releaseType.toLowerCase().includes(normalizedQuery)
     );

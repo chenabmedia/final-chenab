@@ -31,6 +31,8 @@ import {
   saveCmsEntityAdminSdk,
   saveCmsViaAdminSdk,
   saveMediaItemsToAdminSdk,
+  saveSiteContentAdminSdk,
+  saveTicketedShowAdminSdk,
   SERVER_FIREBASE_PROJECT_ID,
   SERVER_FIRESTORE_DATABASE_ID,
   updateDemoSubmissionAdminSdk,
@@ -73,6 +75,8 @@ import {
   validateAndSanitizeCmsEntity,
   validateAndSanitizeCmsPayload,
   validateAndSanitizeMediaPatchItem,
+  validateAndSanitizeSiteContentPatch,
+  validateAndSanitizeTicketedEvent,
 } from './src/server/payloadValidation';
 import {
   LOCAL_UPLOAD_DIR,
@@ -447,6 +451,7 @@ export async function createAppServer() {
   // --- Public Published CMS Endpoint (STRICTLY published content only, never drafts) ---
 
   app.get(['/api/cms/published', '/api/cms/content'], async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     if (!getAdminSdkCredentialStatus().valid) {
       res.status(200).json({
         cms: null,
@@ -1194,6 +1199,7 @@ export async function createAppServer() {
           entityType,
           id,
           publishStatus: result.publishStatus,
+          entity: result.entity,
           firestoreSynced: true,
         });
       } catch (error) {
@@ -1213,6 +1219,159 @@ export async function createAppServer() {
           code: 'CMS_ENTITY_SAVE_FAILED',
           message: `Failed to save ${entityType.slice(0, -1)}.`,
           context: `cms-entity-${entityType}`,
+          error,
+        });
+      }
+    }
+  );
+
+  app.put('/api/admin/cms/show', requireFirebaseAdmin, async (req: AuthenticatedRequest, res) => {
+    const mode = req.body?.mode;
+    if (mode !== 'draft' && mode !== 'publish') {
+      res.status(400).json({ error: 'Invalid save mode. Expected "draft" or "publish".' });
+      return;
+    }
+
+    if (mode === 'publish' && req.adminActor!.role === 'editor') {
+      res.status(403).json({
+        error: 'Editors are not permitted to publish live show details.',
+      });
+      return;
+    }
+
+    const validation = validateAndSanitizeTicketedEvent(req.body?.ticketedEvent, {
+      allowLocalDevUrls: !isProd,
+    });
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const sanitizedShow = validation.ticketedEvent;
+    if (mode === 'publish') {
+      if (
+        sanitizedShow.isSamplePlaceholder === true ||
+        isSampleImageReference(sanitizedShow.posterMediaId, sanitizedShow.posterImage)
+      ) {
+        res.status(400).json({
+          error:
+            'Cannot publish placeholder or sample show details. Replace sample details and poster before publishing.',
+        });
+        return;
+      }
+    }
+
+    try {
+      const result = await saveTicketedShowAdminSdk({
+        ticketedEvent: sanitizedShow,
+        mode,
+        actor: req.adminActor!,
+      });
+      res.json({
+        ok: true,
+        mode,
+        publishStatus: result.publishStatus,
+        ticketedEvent: result.ticketedEvent,
+        firestoreSynced: true,
+      });
+    } catch (error) {
+      if (error instanceof MediaForbiddenError) {
+        res.status(error.status).json({ code: error.code, error: error.message });
+        return;
+      }
+      if (isPermissionDeniedError(error)) {
+        sendAdminSdkIamError(
+          res,
+          'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+        );
+        return;
+      }
+      sendSafeErrorResponse(res, {
+        status: 500,
+        code: 'CMS_SHOW_SAVE_FAILED',
+        message: 'Failed to save show details.',
+        context: 'cms-show',
+        error,
+      });
+    }
+  });
+
+  app.put(
+    '/api/admin/cms/site-content',
+    requireFirebaseAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const mode = req.body?.mode;
+      if (mode !== 'draft' && mode !== 'publish') {
+        res.status(400).json({ error: 'Invalid save mode. Expected "draft" or "publish".' });
+        return;
+      }
+
+      if (mode === 'publish' && req.adminActor!.role === 'editor') {
+        res.status(403).json({
+          error: 'Editors are not permitted to publish live website content.',
+        });
+        return;
+      }
+
+      const validation = validateAndSanitizeSiteContentPatch(req.body?.patch, {
+        allowLocalDevUrls: !isProd,
+      });
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      const patch = validation.patch;
+      if (mode === 'publish') {
+        const hasSampleHero =
+          patch.homepageHero &&
+          isSampleImageReference(patch.homepageHero.mediaId, patch.homepageHero.imageUrl);
+        const hasSampleAbout =
+          patch.aboutVisual &&
+          isSampleImageReference(patch.aboutVisual.mediaId, patch.aboutVisual.imageUrl);
+        const hasSamplePromo =
+          patch.promotionalGraphics?.some((g) =>
+            isSampleImageReference(g.mediaId, g.imageUrl)
+          ) ?? false;
+        if (hasSampleHero || hasSampleAbout || hasSamplePromo) {
+          res.status(400).json({
+            error:
+              'Cannot publish placeholder or sample imagery. Replace sample assets before saving live website content.',
+          });
+          return;
+        }
+      }
+
+      try {
+        const result = await saveSiteContentAdminSdk({
+          patch,
+          mode,
+          actor: req.adminActor!,
+        });
+        res.json({
+          ok: true,
+          mode,
+          publishStatus: result.publishStatus,
+          patch: result.patch,
+          firestoreSynced: true,
+        });
+      } catch (error) {
+        if (error instanceof MediaForbiddenError) {
+          res.status(error.status).json({ code: error.code, error: error.message });
+          return;
+        }
+        if (isPermissionDeniedError(error)) {
+          sendAdminSdkIamError(
+            res,
+            'Preview Admin SDK IAM pending; using preview client Firestore sync.'
+          );
+          return;
+        }
+        sendSafeErrorResponse(res, {
+          status: 500,
+          code: 'CMS_SITE_CONTENT_SAVE_FAILED',
+          message: 'Failed to save website content.',
+          context: 'cms-site-content',
           error,
         });
       }
