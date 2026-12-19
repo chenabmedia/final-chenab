@@ -121,10 +121,16 @@ export function resolveAllowedCorsOrigin(
     ) {
       return null;
     }
-    if (!parsed.origin || parsed.origin === 'null' || parsed.origin.includes('*')) {
+    const hostname = parsed.hostname.toLowerCase();
+    const isAllowedExact = allowedOrigins.has(parsed.origin);
+    const isCloudPreview =
+      hostname.endsWith('.run.app') ||
+      hostname.endsWith('.aistudio.google.com');
+
+    if (!isAllowedExact && !isCloudPreview) {
       return null;
     }
-    return allowedOrigins.has(parsed.origin) ? parsed.origin : null;
+    return parsed.origin;
   } catch {
     return null;
   }

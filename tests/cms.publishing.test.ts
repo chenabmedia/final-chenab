@@ -495,3 +495,108 @@ test('PUT /api/admin/cms/entities/:entityType/:id requires authentication and re
     process.env.DISABLE_VITE_MIDDLEWARE = prevDisableVite;
   }
 });
+
+test('editing an existing draft Artist, Release, and Event and selecting Published promotes them and surfaces them publicly without sitePages/published', async () => {
+  const { store, dbClient } = createTransactionalMockDb({
+    artists: {
+      'art-draft-1': {
+        ...makeArtist({ id: 'art-draft-1', publishStatus: 'draft' }),
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    },
+    releases: {
+      'rel-draft-1': {
+        ...makeRelease({ id: 'rel-draft-1', publishStatus: 'draft' }),
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    },
+    events: {
+      'ev-draft-1': {
+        ...makeEvent({ id: 'ev-draft-1', publishStatus: 'draft' }),
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    },
+  });
+
+  // Initially all three are drafts and sitePages/published does not exist -> public sees nothing
+  const beforePublish = await readPublishedCmsFromAdminSdk({
+    credentialStatus: { mode: 'service_account_json', valid: true },
+    dbClient: dbClient as any,
+  });
+  assert.equal(beforePublish, null);
+
+  // Admin promotes each existing draft to published
+  const artResult = await saveCmsEntityAdminSdk({
+    entityType: 'artists',
+    entity: makeArtist({ id: 'art-draft-1', publishStatus: 'published' }),
+    mode: 'publish',
+    actor: ADMIN_ACTOR,
+    dbClient: dbClient as any,
+  });
+  const relResult = await saveCmsEntityAdminSdk({
+    entityType: 'releases',
+    entity: makeRelease({ id: 'rel-draft-1', publishStatus: 'published' }),
+    mode: 'publish',
+    actor: SUPER_ADMIN,
+    dbClient: dbClient as any,
+  });
+  const evResult = await saveCmsEntityAdminSdk({
+    entityType: 'events',
+    entity: makeEvent({ id: 'ev-draft-1', publishStatus: 'published' }),
+    mode: 'publish',
+    actor: ADMIN_ACTOR,
+    dbClient: dbClient as any,
+  });
+
+  assert.equal(artResult.publishStatus, 'published');
+  assert.equal(relResult.publishStatus, 'published');
+  assert.equal(evResult.publishStatus, 'published');
+  assert.equal(store.artists['art-draft-1']?.createdAt, '2026-12-01T00:00:00.000Z');
+  assert.equal(store.releases['rel-draft-1']?.createdAt, '2026-12-01T00:00:00.000Z');
+  assert.equal(store.events['ev-draft-1']?.createdAt, '2026-12-01T00:00:00.000Z');
+
+  // Even without sitePages/published, all three promoted entities appear on public reads
+  const afterPublish = await readPublishedCmsFromAdminSdk({
+    credentialStatus: { mode: 'service_account_json', valid: true },
+    dbClient: dbClient as any,
+  });
+  assert.ok(afterPublish);
+  assert.deepEqual(
+    afterPublish.artists.map((a) => a.id),
+    ['art-draft-1']
+  );
+  assert.deepEqual(
+    afterPublish.releases.map((r) => r.id),
+    ['rel-draft-1']
+  );
+  assert.deepEqual(
+    afterPublish.events.map((e) => e.id),
+    ['ev-draft-1']
+  );
+});
+
+test('Artist, Release, and Event admin managers submit via saveCmsEntityRecord (PUT /api/admin/cms/entities/:entityType/:id) and show notices only after persistence', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const adminApiSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/adminApi.ts'), 'utf8');
+  assert.ok(
+    adminApiSrc.includes("`/api/admin/cms/entities/${params.entityType}/${encodeURIComponent(params.entity.id)}`")
+  );
+
+  for (const [file, entityType] of [
+    ['src/components/admin/ArtistsManagerSection.tsx', "'artists'"],
+    ['src/components/admin/ReleasesManagerSection.tsx', "'releases'"],
+    ['src/components/admin/EventsManagerSection.tsx', "'events'"],
+  ] as const) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), file), 'utf8');
+    assert.ok(src.includes('saveCmsEntityRecord('), `${file} must call saveCmsEntityRecord`);
+    assert.ok(src.includes(`entityType: ${entityType}`), `${file} must pass entityType ${entityType}`);
+    assert.ok(src.includes('getEntityPublishActionConfig('), `${file} must compute dynamic action config`);
+    assert.ok(src.includes('actionConfig.idleLabel'), `${file} must render dynamic action button label`);
+    const saveIdx = src.indexOf('await saveCmsEntityRecord(');
+    const noticeIdx = src.indexOf('setNotice(', saveIdx);
+    assert.ok(saveIdx > -1 && noticeIdx > saveIdx, `${file} must call setNotice only after saveCmsEntityRecord resolves`);
+  }
+});
+

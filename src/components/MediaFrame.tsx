@@ -104,7 +104,7 @@ export function MediaFrame({
           decoding={priority ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
           onError={() => setHasError(true)}
-          className={`h-full w-full object-cover ${imgClassName}`}
+          className={`h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03] ${imgClassName}`}
         />
       ) : (
         <ArchivalPlate variant={plateVariant} label={plateLabel ?? alt} sublabel={plateSublabel} />

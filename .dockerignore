@@ -20,6 +20,5 @@ firestore-debug.log
 ui-debug.log
 README.md
 bun.lock
-vercel.json
 eslint.config.mjs
 firebase-emulator.json

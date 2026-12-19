@@ -126,3 +126,42 @@ test('Frontend and Backend SDKs explicitly bind to the Standard (default) Firest
   assert.equal(adminModule.SERVER_FIRESTORE_DATABASE_ID, EXPECTED_DATABASE_ID);
   assert.equal(adminModule.adminDb.databaseId, EXPECTED_DATABASE_ID);
 });
+
+test('parseAndValidateServiceAccountJson validates service account JSON, normalizes escaped newlines, and rejects invalid formats or mismatched project IDs', async () => {
+  const { parseAndValidateServiceAccountJson } = await import('../src/server/firebaseAdmin');
+
+  const validJson = JSON.stringify({
+    type: 'service_account',
+    project_id: 'chenab-media-in',
+    client_email: 'firebase-adminsdk@chenab-media-in.iam.gserviceaccount.com',
+    private_key: '-----BEGIN PRIVATE KEY-----\\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC...\\n-----END PRIVATE KEY-----\\n',
+  });
+
+  const res = parseAndValidateServiceAccountJson(validJson, 'chenab-media-in');
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.serviceAccount.project_id, 'chenab-media-in');
+    assert.equal(res.serviceAccount.client_email, 'firebase-adminsdk@chenab-media-in.iam.gserviceaccount.com');
+    assert.equal(res.serviceAccount.private_key.includes('\n'), true);
+    assert.equal(res.serviceAccount.private_key.includes('\\n'), false);
+  }
+
+  // Mismatched project ID
+  const wrongProjectJson = JSON.stringify({
+    type: 'service_account',
+    project_id: 'other-project',
+    client_email: 'bot@other-project.iam.gserviceaccount.com',
+    private_key: '-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----',
+  });
+  const resWrong = parseAndValidateServiceAccountJson(wrongProjectJson, 'chenab-media-in');
+  assert.equal(resWrong.ok, false);
+
+  // Malformed JSON
+  const resBadJson = parseAndValidateServiceAccountJson('not-json', 'chenab-media-in');
+  assert.equal(resBadJson.ok, false);
+
+  // Empty
+  const resEmpty = parseAndValidateServiceAccountJson('', 'chenab-media-in');
+  assert.equal(resEmpty.ok, false);
+});
+

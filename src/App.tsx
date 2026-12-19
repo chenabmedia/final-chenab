@@ -73,7 +73,7 @@ function RouteView() {
         Skip to content
       </a>
       <Navbar />
-      <main id="main-content" className="flex-1">
+      <main key={pathname} id="main-content" className="flex-1 animate-chenab-fade">
         {(() => {
           switch (pathname) {
             case '/':

@@ -169,7 +169,8 @@ function getOrInitAdminApp(): App {
     return getApp();
   }
 
-  const rawServiceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const rawServiceAccountJson =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
   if (rawServiceAccountJson && rawServiceAccountJson.trim()) {
     const validated = parseAndValidateServiceAccountJson(
       rawServiceAccountJson,

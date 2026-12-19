@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
 import { deleteCmsEntityRecord, saveCmsEntityRecord, saveDraftCms } from '../../lib/adminApi';
 import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
@@ -64,10 +64,19 @@ export function EventsManagerSection({
 }: EventsManagerSectionProps) {
   const canManageLifecycle = actor.role === 'super_admin' || actor.role === 'admin';
   const [subTab, setSubTab] = useState<'events' | 'ticketing'>('events');
+  const [statusFilter, setStatusFilter] = useState<'all' | PublishStatus>('all');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(cms.events[0]?.id ?? null);
   const [eventForm, setEventForm] = useState<CmsEvent | null>(cms.events[0] ?? null);
   const [isNew, setIsNew] = useState(false);
+
+  useEffect(() => {
+    if (!eventForm && !isNew && cms.events.length > 0) {
+      const first = cms.events[0];
+      setSelectedId(first.id);
+      setEventForm({ ...first });
+    }
+  }, [cms.events, eventForm, isNew]);
 
   const [ticketedForm, setTicketedForm] = useState<CmsTicketedEvent>(() => ({
     ...cms.ticketedEvent,
@@ -82,15 +91,20 @@ export function EventsManagerSection({
   const [error, setError] = useState<string | null>(null);
 
   const filteredEvents = useMemo(() => {
-    if (!search.trim()) return cms.events;
-    const q = search.toLowerCase();
-    return cms.events.filter(
-      (ev) =>
-        ev.title.toLowerCase().includes(q) ||
-        ev.venue.toLowerCase().includes(q) ||
-        ev.city.toLowerCase().includes(q)
-    );
-  }, [cms.events, search]);
+    return cms.events.filter((ev) => {
+      const st = ev.publishStatus ?? 'draft';
+      if (statusFilter !== 'all' && st !== statusFilter) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return (
+          ev.title.toLowerCase().includes(q) ||
+          ev.venue.toLowerCase().includes(q) ||
+          ev.city.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [cms.events, statusFilter, search]);
 
   const actionConfig = getEntityPublishActionConfig({
     entityKind: 'event',
@@ -338,48 +352,69 @@ export function EventsManagerSection({
 
       {subTab === 'events' ? (
         <>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="relative sm:w-64">
-              <label htmlFor="events-admin-search" className="sr-only">
-                Search events
-              </label>
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#777777]"
-                aria-hidden="true"
-              />
-              <input
-                id="events-admin-search"
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search title, venue, city..."
-                className="h-10 w-full border border-[#262626] bg-[#0D0D0D] pl-9 pr-3 text-xs text-[#F5F5F5] placeholder:text-[#666666] focus:border-[#F5F5F5] focus:outline-none"
-              />
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div role="group" aria-label="Filter events by publish status" className="flex flex-wrap gap-1.5">
+              {(['all', ...PUBLISH_STATUSES] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setStatusFilter(status)}
+                  className={`min-h-[36px] px-3 py-1.5 font-mono text-[11px] tracking-[0.12em] uppercase ${
+                    statusFilter === status
+                      ? 'bg-[#F5F5F5] text-[#0A0A0A]'
+                      : 'border border-[#242424] bg-[#0D0D0D] text-[#999999] hover:text-[#F5F5F5]'
+                  }`}
+                >
+                  {status}
+                </button>
+              ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                const fresh = createEmptyEvent();
-                setSelectedId(fresh.id);
-                setEventForm(fresh);
-                setIsNew(true);
-                setConfirmDelete(false);
-                setNotice(null);
-                setError(null);
-              }}
-              className="inline-flex min-h-[40px] items-center gap-2 bg-[#F5F5F5] px-5 py-2 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>New Event</span>
-            </button>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+              <div className="relative sm:w-64">
+                <label htmlFor="events-admin-search" className="sr-only">
+                  Search events
+                </label>
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#777777]"
+                  aria-hidden="true"
+                />
+                <input
+                  id="events-admin-search"
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search title, venue, city..."
+                  className="h-10 w-full border border-[#262626] bg-[#0D0D0D] pl-9 pr-3 text-xs text-[#F5F5F5] placeholder:text-[#666666] focus:border-[#F5F5F5] focus:outline-none"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const fresh = createEmptyEvent();
+                  setSelectedId(fresh.id);
+                  setEventForm(fresh);
+                  setIsNew(true);
+                  setConfirmDelete(false);
+                  setNotice(null);
+                  setError(null);
+                }}
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-2 bg-[#F5F5F5] px-5 py-2 text-xs font-semibold tracking-[0.14em] text-[#0A0A0A] uppercase hover:opacity-90"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>New Event</span>
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-8 xl:grid-cols-12">
             <div className="xl:col-span-4 space-y-2">
               {filteredEvents.length === 0 ? (
                 <div className="border border-[#222222] bg-[#0D0D0D] p-8 text-center">
-                  <p className="text-sm text-[#CCCCCC]">No events created yet.</p>
+                  <p className="text-sm text-[#CCCCCC]">
+                    {cms.events.length === 0 ? 'No events created yet.' : 'No events match this filter.'}
+                  </p>
                 </div>
               ) : (
                 filteredEvents.map((ev) => {

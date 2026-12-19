@@ -6,7 +6,12 @@ import { useCms } from '../lib/cmsContext';
 import { Link } from '../lib/router';
 import type { EventStatus } from '../types/domain';
 
-const STATUS_FILTERS: Array<'All' | EventStatus> = ['All', 'Tickets Pending', 'Announced'];
+const STATUS_FILTERS: Array<'All' | EventStatus> = [
+  'All',
+  'Tickets Live',
+  'Tickets Pending',
+  'Announced',
+];
 
 export function EventsPage() {
   const { cms } = useCms();

@@ -6,6 +6,49 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+@keyframes chenabFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes chenabFadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes chenabScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-chenab-fade {
+  animation: chenabFadeIn 250ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-chenab-fade-up {
+  animation: chenabFadeInUp 350ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-chenab-scale {
+  animation: chenabScaleIn 250ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @layer base {
   html {
     background-color: #0a0a0a;
@@ -19,7 +62,7 @@
   body {
     background-color: #0a0a0a;
     color: #f5f5f5;
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   h1,

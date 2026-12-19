@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -45,6 +45,11 @@ import { useCms } from '../lib/cmsContext';
 import { FIREBASE_PROJECT_ID } from '../lib/firebase';
 import { useFirebaseAuth } from '../lib/firebaseAuthContext';
 import type { ClientAdminActor } from '../lib/firestoreClient';
+import {
+  calculateMobileMenuTop,
+  DEFAULT_MOBILE_HEADER_HEIGHT,
+  useBodyScrollLock,
+} from '../lib/mobileMenu';
 import { Link } from '../lib/router';
 import type {
   AdminAccount,
@@ -181,6 +186,62 @@ export function AdminPortalPage() {
   const [activeTab, setActiveTab] = useState<AdminModuleTab>('dashboard');
   const [securitySubTab, setSecuritySubTab] = useState<SecuritySubTab>('admins');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [adminMenuTop, setAdminMenuTop] = useState(DEFAULT_MOBILE_HEADER_HEIGHT);
+  const adminMobileHeaderRef = useRef<HTMLDivElement | null>(null);
+  const adminSidebarRef = useRef<HTMLElement | null>(null);
+  const adminToggleButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const updateAdminMenuTop = useCallback(() => {
+    setAdminMenuTop(
+      calculateMobileMenuTop(adminMobileHeaderRef.current?.getBoundingClientRect().bottom),
+    );
+  }, []);
+
+  useBodyScrollLock(mobileNavOpen);
+
+  useLayoutEffect(() => {
+    if (!mobileNavOpen) return;
+    updateAdminMenuTop();
+  }, [mobileNavOpen, updateAdminMenuTop]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+
+    const handleResize = () => {
+      if (window.innerWidth >= 1024) {
+        setMobileNavOpen(false);
+        return;
+      }
+      updateAdminMenuTop();
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileNavOpen(false);
+        adminToggleButtonRef.current?.focus();
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (adminSidebarRef.current?.contains(target)) return;
+      if (adminToggleButtonRef.current?.contains(target)) return;
+      setMobileNavOpen(false);
+    };
+
+    window.addEventListener('resize', handleResize);
+    window.visualViewport?.addEventListener('resize', handleResize);
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.visualViewport?.removeEventListener('resize', handleResize);
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [mobileNavOpen, updateAdminMenuTop]);
   const [draftCms, setDraftCms] = useState<CmsState>(() => createEmptyAuthenticCmsState());
   const [publishedCms, setPublishedCms] = useState<CmsState | null>(null);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
@@ -583,10 +644,18 @@ export function AdminPortalPage() {
   const canPublish = actor.role === 'super_admin' || actor.role === 'admin';
   const firestoreIsEmpty = !publishedCms && mediaItems.length === 0;
 
+  const adminViewportUnit =
+    typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('height', '100dvh')
+      ? '100dvh'
+      : '100vh';
+
   return (
     <div className="flex min-h-screen flex-col bg-[#0A0A0A] text-[#F5F5F5] lg:flex-row">
       {/* Mobile Top Bar */}
-      <div className="sticky top-0 z-40 flex h-16 items-center justify-between border-b border-[#222222] bg-[#0A0A0A]/95 px-5 lg:hidden">
+      <div
+        ref={adminMobileHeaderRef}
+        className="fixed inset-x-0 top-0 z-50 flex h-16 items-center justify-between border-b border-[#222222] bg-[#0A0A0A]/95 px-5 lg:hidden"
+      >
         <div className="flex items-center gap-3">
           <span className="font-display text-sm font-semibold tracking-[0.24em] text-[#F5F5F5]">
             CHENAB
@@ -595,9 +664,14 @@ export function AdminPortalPage() {
         </div>
 
         <button
+          ref={adminToggleButtonRef}
           type="button"
-          onClick={() => setMobileNavOpen((prev) => !prev)}
+          onClick={() => {
+            updateAdminMenuTop();
+            setMobileNavOpen((prev) => !prev);
+          }}
           aria-expanded={mobileNavOpen}
+          aria-controls="admin-mobile-sidebar"
           aria-label={mobileNavOpen ? 'Close admin navigation' : 'Open admin navigation'}
           className="inline-flex h-10 w-10 items-center justify-center border border-[#262626] text-[#F5F5F5]"
         >
@@ -605,12 +679,37 @@ export function AdminPortalPage() {
         </button>
       </div>
 
+      {/* Mobile Top Bar Spacer */}
+      <div aria-hidden="true" className="h-16 shrink-0 lg:hidden" />
+
+      {/* Mobile Backdrop */}
+      {mobileNavOpen ? (
+        <div
+          aria-hidden="true"
+          onClick={() => setMobileNavOpen(false)}
+          className="fixed inset-x-0 bottom-0 z-40 bg-black/70 backdrop-blur-[2px] lg:hidden touch-none overscroll-none"
+          style={{ top: `${adminMenuTop}px` }}
+        />
+      ) : null}
+
       {/* Sidebar Navigation */}
       <aside
+        ref={adminSidebarRef}
+        id="admin-mobile-sidebar"
         aria-label="Admin portal sidebar"
+        style={
+          mobileNavOpen
+            ? {
+                top: `${adminMenuTop}px`,
+                maxHeight: `calc(${adminViewportUnit} - ${adminMenuTop}px)`,
+              }
+            : undefined
+        }
         className={`${
-          mobileNavOpen ? 'block' : 'hidden'
-        } lg:flex lg:w-64 lg:shrink-0 lg:flex-col lg:justify-between border-b lg:border-b-0 lg:border-r border-[#222222] bg-[#0B0B0B]`}
+          mobileNavOpen
+            ? 'fixed inset-x-0 z-50 block overflow-y-auto overscroll-contain'
+            : 'hidden'
+        } lg:static lg:inset-auto lg:flex lg:w-64 lg:shrink-0 lg:flex-col lg:justify-between lg:max-h-none lg:overflow-visible border-b lg:border-b-0 lg:border-r border-[#222222] bg-[#0B0B0B]`}
       >
         <div>
           <div className="hidden lg:block border-b border-[#222222] px-6 py-6">
@@ -677,6 +776,7 @@ export function AdminPortalPage() {
           {isExternalPublicLink ? (
             <a
               href={publicSiteHref}
+              onClick={() => setMobileNavOpen(false)}
               className="flex min-h-[40px] items-center justify-between px-3 text-xs text-[#CCCCCC] hover:bg-[#141414] hover:text-[#F5F5F5]"
             >
               <span>View Public Website</span>
@@ -685,6 +785,7 @@ export function AdminPortalPage() {
           ) : (
             <Link
               href="/"
+              onClick={() => setMobileNavOpen(false)}
               className="flex min-h-[40px] items-center justify-between px-3 text-xs text-[#CCCCCC] hover:bg-[#141414] hover:text-[#F5F5F5]"
             >
               <span>View Public Website</span>

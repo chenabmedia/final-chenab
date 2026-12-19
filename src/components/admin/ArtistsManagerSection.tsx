@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
 import { deleteCmsEntityRecord, saveCmsEntityRecord } from '../../lib/adminApi';
 import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
@@ -57,6 +57,17 @@ export function ArtistsManagerSection({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!draftForm && !isNew && cms.artists.length > 0) {
+      const first = cms.artists[0];
+      setSelectedId(first.id);
+      setDraftForm({
+        ...first,
+        socialLinks: { ...(first.socialLinks ?? {}) },
+      });
+    }
+  }, [cms.artists, draftForm, isNew]);
 
   const filteredArtists = useMemo(() => {
     return cms.artists.filter((a) => {

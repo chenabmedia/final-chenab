@@ -25,7 +25,39 @@ const CmsContext = createContext<CmsContextValue>({
   setCmsDirect: () => {},
 });
 
-const PUBLISHED_API_TIMEOUT_MS = 6000;
+const PUBLISHED_API_TIMEOUT_MS = 8000;
+const PUBLISHED_API_RETRY_BACKOFF_MS = [1000, 2000, 4000] as const;
+const TRANSIENT_STATUS_CODES = new Set([502, 503, 504]);
+
+async function fetchPublishedApiWithRetry(url: string): Promise<Response | null> {
+  for (let attempt = 0; attempt <= PUBLISHED_API_RETRY_BACKOFF_MS.length; attempt += 1) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), PUBLISHED_API_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (
+        attempt < PUBLISHED_API_RETRY_BACKOFF_MS.length &&
+        TRANSIENT_STATUS_CODES.has(response.status)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, PUBLISHED_API_RETRY_BACKOFF_MS[attempt]));
+        continue;
+      }
+      return response;
+    } catch {
+      if (attempt < PUBLISHED_API_RETRY_BACKOFF_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, PUBLISHED_API_RETRY_BACKOFF_MS[attempt]));
+        continue;
+      }
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  return null;
+}
 
 export function CmsProvider({
   children,
@@ -51,23 +83,14 @@ export function CmsProvider({
       // 2. Optional Express published fallback only when an explicit API origin (or dev proxy) is configured
       const publishedApiUrl = tryResolveApiUrl('/api/cms/published');
       if (publishedApiUrl) {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), PUBLISHED_API_TIMEOUT_MS);
-        try {
-          const response = await fetch(publishedApiUrl, {
-            cache: 'no-store',
-            signal: controller.signal,
-          });
-          if (response.ok) {
-            const payload = (await response.json()) as { cms?: CmsState | null };
-            if (payload.cms) {
-              setCms(sanitizePublishedCmsForPublic(payload.cms));
-              setSource('firestore');
-              return;
-            }
+        const response = await fetchPublishedApiWithRetry(publishedApiUrl);
+        if (response?.ok) {
+          const payload = (await response.json()) as { cms?: CmsState | null };
+          if (payload.cms) {
+            setCms(sanitizePublishedCmsForPublic(payload.cms));
+            setSource('firestore');
+            return;
           }
-        } finally {
-          clearTimeout(timeoutId);
         }
       }
 

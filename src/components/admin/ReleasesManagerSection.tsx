@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, Search, Trash2 } from 'lucide-react';
 import { deleteCmsEntityRecord, saveCmsEntityRecord } from '../../lib/adminApi';
 import { getEntityPublishActionConfig, upsertEntityInCmsState } from '../../lib/cmsPublishing';
@@ -64,6 +64,17 @@ export function ReleasesManagerSection({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!draftForm && !isNew && cms.releases.length > 0) {
+      const first = cms.releases[0];
+      setSelectedId(first.id);
+      setDraftForm({
+        ...first,
+        tracks: first.tracks.map((t) => ({ ...t })),
+      });
+    }
+  }, [cms.releases, draftForm, isNew]);
 
   const filteredReleases = useMemo(() => {
     return cms.releases.filter((r) => {
